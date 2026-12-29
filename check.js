@@ -51,10 +51,17 @@ assert.deepStrictEqual(jwplayer('sources: [{file:"/v.mp4",label:"720p"}]', 'http
     process.env.MEDIAFLOW_URL = 'http://mediaflow:8888/';
     globalThis.fetch = async url => {
         assert.ok(url.startsWith('http://mediaflow:8888/extractor/video?host=Doodstream&d=https%3A%2F%2Fvide0.net%2Fe%2Fabc'), url);
-        return { ok: true, text: async () => JSON.stringify({ destination_url: 'https://cdn.example/x?token=1', request_headers: { referer: 'https://playmogo.com/' } }) };
+        return { ok: true, json: async () => ({ destination_url: 'https://cdn.example/x?token=1', request_headers: { referer: 'https://playmogo.com/' } }) };
     };
     assert.deepStrictEqual(await resolveEmbed('https://vide0.net/e/abc', 'https://x.example/'),
         [{ url: 'https://cdn.example/x?token=1', quality: 'auto', headers: { referer: 'https://playmogo.com/' }, host: 'vide0.net' }]);
+    // eine langsame Auflösung hält die Antwort nicht auf und steht beim nächsten Abruf bereit
+    process.env.MEDIAFLOW_WAIT_MS = '10';
+    globalThis.fetch = () => new Promise(resolve => setTimeout(resolve, 60, { ok: true, json: async () => ({ destination_url: 'https://cdn.example/slow' }) }));
+    assert.deepStrictEqual(await resolveEmbed('https://vide0.net/e/slow', 'https://x.example/'), []);
+    await new Promise(resolve => setTimeout(resolve, 100));
+    assert.strictEqual((await resolveEmbed('https://vide0.net/e/slow', 'https://x.example/'))[0].url, 'https://cdn.example/slow');
+    delete process.env.MEDIAFLOW_WAIT_MS;
     delete process.env.MEDIAFLOW_URL;
 
     // TMDB and the sites cut seasons differently -> resolve by absolute episode position.
