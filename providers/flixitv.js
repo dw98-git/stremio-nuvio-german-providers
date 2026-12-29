@@ -406,15 +406,42 @@ var HOSTS = [
   [streamtape, ["streamtape", "watchadsontape.com", "shavetape.cash"]]
 ];
 var mediaFlow = () => typeof process !== "undefined" && process.env && (process.env.MEDIAFLOW_URL || "").replace(/\/+$/, "") || "";
-var MEDIAFLOW_TIMEOUT_MS = 2e4;
-function viaMediaFlow(url) {
+var MEDIAFLOW_TIMEOUT_MS = 6e4;
+var DONE_TTL_MS = 30 * 60 * 1e3;
+var FAIL_TTL_MS = 2 * 60 * 1e3;
+var solved = /* @__PURE__ */ new Map();
+function extract(url) {
   return __async(this, null, function* () {
     const password = process.env.MEDIAFLOW_PASSWORD;
-    const res = yield getJson(
+    const res = yield fetch(
       `${mediaFlow()}/extractor/video?host=Doodstream&d=${encodeURIComponent(url)}${password ? `&api_password=${encodeURIComponent(password)}` : ""}`,
       { signal: AbortSignal.timeout(MEDIAFLOW_TIMEOUT_MS) }
     );
-    return [{ url: res.destination_url, quality: "auto", headers: res.request_headers || {} }];
+    if (!res.ok) throw new Error(`MediaFlow HTTP ${res.status}`);
+    const data = yield res.json();
+    return [{ url: data.destination_url, quality: "auto", headers: data.request_headers || {} }];
+  });
+}
+function viaMediaFlow(url) {
+  return __async(this, null, function* () {
+    let entry = solved.get(url);
+    if (!entry || Date.now() > entry.until) {
+      entry = { until: Date.now() + DONE_TTL_MS };
+      entry.streams = extract(url).catch((e) => {
+        entry.until = Date.now() + FAIL_TTL_MS;
+        console.error(`[mediaflow] ${url}: ${String(e.message).replace(/api_password=[^&\s]+/g, "api_password=***")}`);
+        return [];
+      });
+      if (solved.size >= 500) solved.clear();
+      solved.set(url, entry);
+    }
+    let timer;
+    const wait = Number(process.env.MEDIAFLOW_WAIT_MS) || 5e3;
+    const streams = yield Promise.race([entry.streams, new Promise((resolve) => {
+      timer = setTimeout(resolve, wait, []);
+    })]);
+    clearTimeout(timer);
+    return streams.map((s) => Object.assign({}, s));
   });
 }
 var BLOCKED = ["dood", "d000d.com", "vide0.net", "dsvplay.com", "dooodster.com", "doods.pro", "playmogo.com", "d0000d.com", "ds2play.com", "doodstream.com", "do7go.com"];
@@ -434,7 +461,7 @@ function resolveEmbed(url, referer) {
       const host = url.split("/")[2].replace(/^www\./, "");
       return (yield (dood2 ? viaMediaFlow : decoderFor(url))(url, referer)).filter((s) => s.url).map((s) => Object.assign(s, { host }));
     } catch (e) {
-      console.error(`[extractor] ${url}: ${String(e.message).replace(/api_password=[^&\s]+/g, "api_password=***")}`);
+      console.error(`[extractor] ${url}: ${e.message}`);
       return [];
     }
   });

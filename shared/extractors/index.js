@@ -1,5 +1,4 @@
 import * as h from './hosters.js';
-import { getJson } from '../http.js';
 
 // host (without www.) -> decoder; mirrors from GermanProviders' extractor registrations + CloudStream core
 const HOSTS = [
@@ -18,14 +17,40 @@ const HOSTS = [
 // Nur auf dem Addon-Server: DoodStream über einen eigenen MediaFlow Proxy auflösen (MEDIAFLOW_URL, intern).
 // Er liefert die echte Video-URL samt Headern als JSON; ausgeliefert wird sie wie jede andere über unseren Proxy.
 const mediaFlow = () => (typeof process !== 'undefined' && process.env && (process.env.MEDIAFLOW_URL || '').replace(/\/+$/, '')) || '';
-// kürzer als die Provider-Deadline, sonst gingen bei einem hängenden Solver alle Streams des Providers verloren
-const MEDIAFLOW_TIMEOUT_MS = 20000;
+// Die Auflösung (Browser-Solver) dauert oft länger, als Stremio-Clients auf eine Antwort warten. Deshalb nur kurz
+// warten und im Hintergrund weiterlaufen lassen: beim nächsten Abruf liegt das Ergebnis hier. Bewusst fetch statt
+// send(), sonst würde provider() doch auf den Abschluss warten und alle anderen Streams mit aufhalten.
+const MEDIAFLOW_TIMEOUT_MS = 60000;
+const DONE_TTL_MS = 30 * 60 * 1000;
+const FAIL_TTL_MS = 2 * 60 * 1000;
+const solved = new Map();
+
+async function extract(url) {
+    const password = process.env.MEDIAFLOW_PASSWORD;
+    const res = await fetch(`${mediaFlow()}/extractor/video?host=Doodstream&d=${encodeURIComponent(url)}${password ? `&api_password=${encodeURIComponent(password)}` : ''}`,
+        { signal: AbortSignal.timeout(MEDIAFLOW_TIMEOUT_MS) });
+    if (!res.ok) throw new Error(`MediaFlow HTTP ${res.status}`);
+    const data = await res.json();
+    return [{ url: data.destination_url, quality: 'auto', headers: data.request_headers || {} }];
+}
 
 async function viaMediaFlow(url) {
-    const password = process.env.MEDIAFLOW_PASSWORD;
-    const res = await getJson(`${mediaFlow()}/extractor/video?host=Doodstream&d=${encodeURIComponent(url)}${password ? `&api_password=${encodeURIComponent(password)}` : ''}`,
-        { signal: AbortSignal.timeout(MEDIAFLOW_TIMEOUT_MS) });
-    return [{ url: res.destination_url, quality: 'auto', headers: res.request_headers || {} }];
+    let entry = solved.get(url);
+    if (!entry || Date.now() > entry.until) {
+        entry = { until: Date.now() + DONE_TTL_MS };
+        entry.streams = extract(url).catch(e => {
+            entry.until = Date.now() + FAIL_TTL_MS;
+            console.error(`[mediaflow] ${url}: ${String(e.message).replace(/api_password=[^&\s]+/g, 'api_password=***')}`);
+            return [];
+        });
+        if (solved.size >= 500) solved.clear();
+        solved.set(url, entry);
+    }
+    let timer;
+    const wait = Number(process.env.MEDIAFLOW_WAIT_MS) || 5000;
+    const streams = await Promise.race([entry.streams, new Promise(resolve => { timer = setTimeout(resolve, wait, []); })]);
+    clearTimeout(timer);
+    return streams.map(s => Object.assign({}, s));
 }
 
 // Dood answers every non-browser client with a Cloudflare challenge on all of these domains, so asking only costs a
@@ -50,7 +75,7 @@ export async function resolveEmbed(url, referer) {
         const host = url.split('/')[2].replace(/^www\./, '');
         return (await (dood ? viaMediaFlow : decoderFor(url))(url, referer)).filter(s => s.url).map(s => Object.assign(s, { host }));
     } catch (e) {
-        console.error(`[extractor] ${url}: ${String(e.message).replace(/api_password=[^&\s]+/g, 'api_password=***')}`);
+        console.error(`[extractor] ${url}: ${e.message}`);
         return [];
     }
 }
