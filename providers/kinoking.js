@@ -398,6 +398,18 @@ var HOSTS = [
   [vidoza, ["vidoza.net", "videzz.net"]],
   [streamtape, ["streamtape", "watchadsontape.com", "shavetape.cash"]]
 ];
+var mediaFlow = () => typeof process !== "undefined" && process.env && (process.env.MEDIAFLOW_URL || "").replace(/\/+$/, "") || "";
+var MEDIAFLOW_TIMEOUT_MS = 2e4;
+function viaMediaFlow(url) {
+  return __async(this, null, function* () {
+    const password = process.env.MEDIAFLOW_PASSWORD;
+    const res = yield getJson(
+      `${mediaFlow()}/extractor/video?host=Doodstream&d=${encodeURIComponent(url)}${password ? `&api_password=${encodeURIComponent(password)}` : ""}`,
+      { signal: AbortSignal.timeout(MEDIAFLOW_TIMEOUT_MS) }
+    );
+    return [{ url: res.destination_url, quality: "auto", headers: res.request_headers || {} }];
+  });
+}
 var BLOCKED = ["dood", "d000d.com", "vide0.net", "dsvplay.com", "dooodster.com", "doods.pro", "playmogo.com", "d0000d.com", "ds2play.com", "doodstream.com", "do7go.com"];
 var hostOf = (url) => (url.match(/^https?:\/\/(?:www\.)?([^/:?#]+)/i) || [])[1] || "";
 var listed = (host, names) => names.some((n) => host === n || !n.includes(".") && host.includes(n));
@@ -409,12 +421,13 @@ function resolveEmbed(url, referer) {
   return __async(this, null, function* () {
     if (!url) return [];
     if (url.startsWith("//")) url = "https:" + url;
-    if (listed(hostOf(url), BLOCKED)) return [];
+    const dood2 = listed(hostOf(url), BLOCKED);
+    if (dood2 && !mediaFlow()) return [];
     try {
       const host = url.split("/")[2].replace(/^www\./, "");
-      return (yield decoderFor(url)(url, referer)).filter((s) => s.url).map((s) => Object.assign(s, { host }));
+      return (yield (dood2 ? viaMediaFlow : decoderFor(url))(url, referer)).filter((s) => s.url).map((s) => Object.assign(s, { host }));
     } catch (e) {
-      console.error(`[extractor] ${url}: ${e.message}`);
+      console.error(`[extractor] ${url}: ${String(e.message).replace(/api_password=[^&\s]+/g, "api_password=***")}`);
       return [];
     }
   });
@@ -426,11 +439,12 @@ var resolveAll = (urls, referer) => __async(null, null, function* () {
 // src/kinoking/meinecloud.js
 function meineCloud(url, referer) {
   return __async(this, null, function* () {
+    url = url.replace("meinecloud.click", "devideosrc.co");
     const html = yield getText(url, { headers: { Referer: referer } });
     let links = (html.match(/data-link="[^"]+"/g) || []).map((m2) => m2.slice(11, -1));
     const m = html.match(/type:\s*['"](\w+)['"],\s*id:\s*"([^"]+)",\s*token:\s*"([^"]+)"/);
     if (!links.length && m) {
-      const res = yield postJson("https://meinecloud.click/api/embed-links", { type: m[1], id: m[2], token: m[3] }, { headers: { Referer: url, Origin: "https://meinecloud.click" } });
+      const res = yield postJson("https://devideosrc.co/api/embed-links", { type: m[1], id: m[2], token: m[3] }, { headers: { Referer: url, Origin: "https://devideosrc.co" } });
       links = (res.sources || []).map((s) => s.url);
     }
     return resolveAll(links.map((l) => l.startsWith("//") ? "https:" + l : l), url);
@@ -439,7 +453,7 @@ function meineCloud(url, referer) {
 
 // src/kinoking/index.js
 var BASE = "https://kinoking.cc";
-var resolve = (url) => (/meinecloud\.click/.test(url) ? meineCloud(url, BASE + "/") : resolveEmbed(url, BASE + "/")).catch(() => []);
+var resolve = (url) => (/meinecloud\.click|devideosrc\.co/.test(url) ? meineCloud(url, BASE + "/") : resolveEmbed(url, BASE + "/")).catch(() => []);
 var SLOW_MS = 8e3;
 function findEntry(meta) {
   return __async(this, null, function* () {

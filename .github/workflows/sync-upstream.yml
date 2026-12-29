@@ -51,8 +51,8 @@ jobs:
             git commit --no-edit
           fi
           npm ci
-          node build.js serienstream
-          git diff --quiet || git commit -am 'build: serienstream nach Upstream-Merge neu gebaut'
+          npm run build
+          git diff --quiet || git commit -am 'build: Provider nach Upstream-Merge neu gebaut'
           npm run check
           echo 'push=true' >> "$GITHUB_OUTPUT"
 

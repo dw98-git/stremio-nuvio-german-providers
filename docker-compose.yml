@@ -23,8 +23,25 @@ services:
       PROBE_OVERALL_TIMEOUT_MS: ${PROBE_OVERALL_TIMEOUT_MS:-4500}
       ID_CACHE_TTL_DAYS: ${ID_CACHE_TTL_DAYS:-90}
       PROVIDERS: ${PROVIDERS:-}
+      MEDIAFLOW_URL: ${MEDIAFLOW_URL:-}
+      MEDIAFLOW_PASSWORD: ${MEDIAFLOW_PASSWORD:-}
       FORCE_PROXY_HOSTS: ${FORCE_PROXY_HOSTS:-}
       FORCE_DIRECT_HOSTS: ${FORCE_DIRECT_HOSTS:-}
       ADDON_NAME: ${ADDON_NAME:-German Providers (Self-Hosted)}
       ADDON_ID: ${ADDON_ID:-com.germanproviders.selfhosted}
+    restart: unless-stopped
+
+  # Optional, für DoodStream: mit COMPOSE_PROFILES=mediaflow in der .env mitstarten. Beide nur intern erreichbar.
+  mediaflow:
+    image: mhdzumair/mediaflow-proxy:latest
+    profiles: [mediaflow]
+    environment:
+      API_PASSWORD: ${MEDIAFLOW_PASSWORD:-}
+      BYPARR_URL: http://byparr:8191
+    restart: unless-stopped
+
+  # Browser, der die Cloudflare-Prüfung von DoodStream löst (braucht einige hundert MB RAM)
+  byparr:
+    image: ghcr.io/thephaseless/byparr:latest
+    profiles: [mediaflow]
     restart: unless-stopped

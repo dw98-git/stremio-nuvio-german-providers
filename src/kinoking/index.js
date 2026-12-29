@@ -7,7 +7,7 @@ import { meineCloud } from './meinecloud.js';
 
 const BASE = 'https://kinoking.cc';
 
-const resolve = url => (/meinecloud\.click/.test(url) ? meineCloud(url, BASE + '/') : resolveEmbed(url, BASE + '/')).catch(() => []);
+const resolve = url => (/meinecloud\.click|devideosrc\.co/.test(url) ? meineCloud(url, BASE + '/') : resolveEmbed(url, BASE + '/')).catch(() => []);
 
 // The site sometimes takes 15-20 s per page and Nuvio TV cannot abort a request. When the search was already that slow,
 // the episode page is not worth a second wait: giving up frees the plugin slot instead of holding it for 35 s and more.

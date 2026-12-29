@@ -2,10 +2,11 @@ import { getText, postJson, provider } from '../../shared/http.js';
 import { getMeta } from '../../shared/tmdb.js';
 import { resolveAll } from '../../shared/extractors/index.js';
 
-const CLOUD = 'https://meinecloud.click';
+// meinecloud.click ist nur noch eine geparkte Domain; derselbe Player samt API liegt jetzt auf devideosrc.co
+const CLOUD = 'https://devideosrc.co';
 
 // hdfilme (now hdfilme.cafe, its own search is broken server-side) embeds every title as a
-// meinecloud.click player keyed by IMDb id (/movie/<imdb>, /serial/<imdb>), so we go there directly.
+// meinecloud player keyed by IMDb id (/movie/<imdb>, /serial/<imdb>), so we go there directly.
 async function getStreams(tmdbId, mediaType, season, episode) {
     try {
         const meta = await getMeta(tmdbId, mediaType);

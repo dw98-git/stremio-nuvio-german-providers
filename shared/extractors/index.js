@@ -1,4 +1,5 @@
 import * as h from './hosters.js';
+import { getJson } from '../http.js';
 
 // host (without www.) -> decoder; mirrors from GermanProviders' extractor registrations + CloudStream core
 const HOSTS = [
@@ -13,6 +14,19 @@ const HOSTS = [
     [h.vidoza, ['vidoza.net', 'videzz.net']],
     [h.streamtape, ['streamtape', 'watchadsontape.com', 'shavetape.cash']],
 ];
+
+// Nur auf dem Addon-Server: DoodStream über einen eigenen MediaFlow Proxy auflösen (MEDIAFLOW_URL, intern).
+// Er liefert die echte Video-URL samt Headern als JSON; ausgeliefert wird sie wie jede andere über unseren Proxy.
+const mediaFlow = () => (typeof process !== 'undefined' && process.env && (process.env.MEDIAFLOW_URL || '').replace(/\/+$/, '')) || '';
+// kürzer als die Provider-Deadline, sonst gingen bei einem hängenden Solver alle Streams des Providers verloren
+const MEDIAFLOW_TIMEOUT_MS = 20000;
+
+async function viaMediaFlow(url) {
+    const password = process.env.MEDIAFLOW_PASSWORD;
+    const res = await getJson(`${mediaFlow()}/extractor/video?host=Doodstream&d=${encodeURIComponent(url)}${password ? `&api_password=${encodeURIComponent(password)}` : ''}`,
+        { signal: AbortSignal.timeout(MEDIAFLOW_TIMEOUT_MS) });
+    return [{ url: res.destination_url, quality: 'auto', headers: res.request_headers || {} }];
+}
 
 // Dood answers every non-browser client with a Cloudflare challenge on all of these domains, so asking only costs a
 // request, and Nuvio TV runs a plugin's requests one after the other. Unknown Dood mirrors still go through sniff().
@@ -30,12 +44,13 @@ export function decoderFor(url) {
 export async function resolveEmbed(url, referer) {
     if (!url) return [];
     if (url.startsWith('//')) url = 'https:' + url;
-    if (listed(hostOf(url), BLOCKED)) return [];
+    const dood = listed(hostOf(url), BLOCKED);
+    if (dood && !mediaFlow()) return [];
     try {
         const host = url.split('/')[2].replace(/^www\./, '');
-        return (await decoderFor(url)(url, referer)).filter(s => s.url).map(s => Object.assign(s, { host }));
+        return (await (dood ? viaMediaFlow : decoderFor(url))(url, referer)).filter(s => s.url).map(s => Object.assign(s, { host }));
     } catch (e) {
-        console.error(`[extractor] ${url}: ${e.message}`);
+        console.error(`[extractor] ${url}: ${String(e.message).replace(/api_password=[^&\s]+/g, 'api_password=***')}`);
         return [];
     }
 }

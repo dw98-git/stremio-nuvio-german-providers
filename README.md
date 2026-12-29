@@ -9,7 +9,7 @@ Das komplette Scraping-JavaScript und der optionale Stream-Proxy laufen auf **de
 
 ## Features
 
-- **14 deutsche Provider** für Filme, Serien & Anime (parallel abgefragt, gecacht)
+- **15 deutsche Provider** für Filme, Serien & Anime (parallel abgefragt, gecacht)
 - **Interaktive Konfigurationsseite (`/configure`):**
   - Einstellungen werden stateless direkt in die Addon-URL kodiert (`/c/<config>/manifest.json`) – jedes Gerät kann eigene Optionen haben, ohne Datenbank
   - **Sortierung:** Sprache → höchste Qualität zuerst (Standard), höchste Qualität ganz oben oder Provider-Reihenfolge
@@ -37,6 +37,21 @@ Auf `/configure` kannst du E-Mail und Passwort deines Serienstream-Kontos hinter
 - Danach die neue URL in Stremio / Nuvio installieren.
 - Wer die URL kennt, nutzt dein Konto mit, kann das Passwort aber nicht auslesen.
 - Schlägt die Anmeldung beim Abruf fehl, sucht das Addon anonym weiter.
+
+## DoodStream über MediaFlow Proxy (optional)
+
+DoodStream sperrt normale Abrufe per Cloudflare. In die `.env`:
+
+```env
+COMPOSE_PROFILES=mediaflow
+MEDIAFLOW_URL=http://mediaflow:8888
+MEDIAFLOW_PASSWORD=ein_eigenes_passwort
+```
+
+Dann `docker compose up -d --build`. DoodStream kann trotzdem ein Captcha erzwingen, besonders bei Server-IPs.
+Nur im Modus `hybrid` oder `proxy`, weil der Video-Link an die IP des Servers gebunden ist.
+
+---
 
 ## Automatischer Upstream-Sync (Fork)
 
@@ -125,7 +140,7 @@ docker compose up -d --build
 
 ---
 
-## Enthaltene Provider (14)
+## Enthaltene Provider (15)
 
 | # | ID | Seite / Backend | Inhalt |
 |---|---|---|---|
@@ -136,13 +151,14 @@ docker compose up -d --build
 | 5 | `huhuto` | Huhu (`huhu.to`) | Filme & Serien |
 | 6 | `filmpalast` | FilmPalast (`filmpalast.to`) | Filme & Serien |
 | 7 | `megakino` | Megakino (`megakino4.to` → aktuelle TLD) | Filme & Serien |
-| 8 | `hdfilme` | HDFilme (`hdfilme.cafe` → `meinecloud.click`) | Filme |
+| 8 | `hdfilme` | HDFilme (`hdfilme.cafe` → `devideosrc.co`) | Filme |
 | 9 | `kinoking` | KinoKing (`kinoking.cc`) | Serien |
 | 10 | `movie2k` | Movie2k (`movie2k.ch`) | Filme & Serien |
 | 11 | `streamcloud` | Streamcloud (`streamcloud.date` → `devideosrc.co`) | Filme & Serien |
 | 12 | `moflix` | Moflix (`moflix-stream.xyz`) | Filme & Serien |
 | 13 | `kinoger` | KinoGer (`kinoger.com`) | Filme & Serien |
 | 14 | `flixitv` | FlixiTV (`flixitv-stream.eu`) | Filme & Serien |
+| 15 | `einschalten` | Einschalten (`einschalten.in`) | Filme (braucht MediaFlow) |
 
 ---
 
