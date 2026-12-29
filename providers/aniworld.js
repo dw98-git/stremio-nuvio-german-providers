@@ -394,6 +394,18 @@ var HOSTS = [
   [vidoza, ["vidoza.net", "videzz.net"]],
   [streamtape, ["streamtape", "watchadsontape.com", "shavetape.cash"]]
 ];
+var mediaFlow = () => typeof process !== "undefined" && process.env && (process.env.MEDIAFLOW_URL || "").replace(/\/+$/, "") || "";
+var MEDIAFLOW_TIMEOUT_MS = 2e4;
+function viaMediaFlow(url) {
+  return __async(this, null, function* () {
+    const password = process.env.MEDIAFLOW_PASSWORD;
+    const res = yield getJson(
+      `${mediaFlow()}/extractor/video?host=Doodstream&d=${encodeURIComponent(url)}${password ? `&api_password=${encodeURIComponent(password)}` : ""}`,
+      { signal: AbortSignal.timeout(MEDIAFLOW_TIMEOUT_MS) }
+    );
+    return [{ url: res.destination_url, quality: "auto", headers: res.request_headers || {} }];
+  });
+}
 var BLOCKED = ["dood", "d000d.com", "vide0.net", "dsvplay.com", "dooodster.com", "doods.pro", "playmogo.com", "d0000d.com", "ds2play.com", "doodstream.com", "do7go.com"];
 var hostOf = (url) => (url.match(/^https?:\/\/(?:www\.)?([^/:?#]+)/i) || [])[1] || "";
 var listed = (host, names) => names.some((n) => host === n || !n.includes(".") && host.includes(n));
@@ -405,12 +417,13 @@ function resolveEmbed(url, referer) {
   return __async(this, null, function* () {
     if (!url) return [];
     if (url.startsWith("//")) url = "https:" + url;
-    if (listed(hostOf(url), BLOCKED)) return [];
+    const dood2 = listed(hostOf(url), BLOCKED);
+    if (dood2 && !mediaFlow()) return [];
     try {
       const host = url.split("/")[2].replace(/^www\./, "");
-      return (yield decoderFor(url)(url, referer)).filter((s) => s.url).map((s) => Object.assign(s, { host }));
+      return (yield (dood2 ? viaMediaFlow : decoderFor(url))(url, referer)).filter((s) => s.url).map((s) => Object.assign(s, { host }));
     } catch (e) {
-      console.error(`[extractor] ${url}: ${e.message}`);
+      console.error(`[extractor] ${url}: ${String(e.message).replace(/api_password=[^&\s]+/g, "api_password=***")}`);
       return [];
     }
   });
@@ -612,8 +625,7 @@ function solvePow(salt, challenge, max) {
 }
 
 // src/serienstream/gate.js
-function createGate(base) {
-  const jar = {};
+function createGate(base, jar = {}) {
   const cookieStr = () => Object.entries(jar).map(([k, v]) => k + "=" + v).join("; ");
   const harvest = (res) => {
     const list = typeof res.headers.getSetCookie === "function" ? res.headers.getSetCookie() : (res.headers.get("set-cookie") || "").split(/,(?=\s*[\w-]+=)/).filter(Boolean);
@@ -641,6 +653,22 @@ function createGate(base) {
     });
   }
   return {
+    // Laravel-Formularlogin: CSRF-Token von GET /login, dann POST. Erfolg = Redirect weg von /login.
+    login(email, password) {
+      return __async(this, null, function* () {
+        const page = yield walk(base + "/login", {}, "GET");
+        const csrf = page.ok ? ((yield page.text()).match(/name="_token" value="([^"]+)"/) || [])[1] : "";
+        if (!csrf) throw new Error(`Login-Seite nicht lesbar (HTTP ${page.status})`);
+        const res = yield walk(
+          base + "/login",
+          { Referer: base + "/login", Origin: base, "Content-Type": "application/x-www-form-urlencoded" },
+          "POST",
+          `_token=${encodeURIComponent(csrf)}&email=${encodeURIComponent(email)}&password=${encodeURIComponent(password)}`
+        );
+        const loc = res.headers.get("location");
+        return !!loc && [302, 303].includes(res.status) && !/\/login/.test(loc);
+      });
+    },
     // GET the episode page keeping its cookies; return the html and the CSRF token for POST /r
     episode(epUrl) {
       return __async(this, null, function* () {
