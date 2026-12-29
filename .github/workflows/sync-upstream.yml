@@ -1,0 +1,63 @@
+# Holt täglich die Änderungen aus dem Original-Repo und merged sie nach main.
+# Bei einem echten Konflikt schlägt der Lauf fehl (GitHub schickt dann eine E-Mail), main bleibt unverändert.
+# Hinweis: Ändert upstream Dateien unter .github/workflows/, lehnt GitHub den Push ab -> dann einmal "Sync fork" von Hand.
+name: Sync upstream
+
+on:
+  schedule:
+    - cron: '17 3 * * *' # täglich 03:17 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sync-upstream
+
+jobs:
+  sync:
+    if: github.repository != 'consti75/stremio-nuvio-german-providers'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: false # upstream-Code (npm ci/check) soll das Token nicht sehen
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Merge upstream, rebuild, check
+        id: merge
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git fetch https://github.com/consti75/stremio-nuvio-german-providers.git main
+          if git merge-base --is-ancestor FETCH_HEAD HEAD; then
+            echo 'Bereits aktuell.'
+            exit 0
+          fi
+          if ! git merge --no-edit FETCH_HEAD; then
+            # providers/*.js sind generiert: nur dort liegende Konflikte löst ein Neubau
+            conflicts=$(git diff --name-only --diff-filter=U)
+            if echo "$conflicts" | grep -qv '^providers/[^/]*\.js$'; then
+              echo "::error::Merge-Konflikt, bitte von Hand lösen: $(echo $conflicts)"
+              exit 1
+            fi
+            npm ci
+            for f in $conflicts; do node build.js "$(basename "$f" .js)"; git add "$f"; done
+            git commit --no-edit
+          fi
+          npm ci
+          node build.js serienstream
+          git diff --quiet || git commit -am 'build: serienstream nach Upstream-Merge neu gebaut'
+          npm run check
+          echo 'push=true' >> "$GITHUB_OUTPUT"
+
+      - name: Push
+        if: steps.merge.outputs.push == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: git push "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" HEAD:main

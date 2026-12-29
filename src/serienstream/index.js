@@ -4,10 +4,11 @@ import { load, all } from '../../shared/dom.js';
 import { resolveEmbed } from '../../shared/extractors/index.js';
 import { bySlug, pickSeries, resolveEpisodePath } from './common.js';
 import { createGate } from './gate.js';
+import { session } from './login.js';
 
 const BASE = 'https://serienstream.to';
 
-async function getStreams(tmdbId, mediaType, season, episode) {
+async function getStreams(tmdbId, mediaType, season, episode, auth) {
     if (mediaType !== 'tv' || season == null || episode == null) return [];
     try {
         const meta = await getMeta(tmdbId, mediaType);
@@ -22,7 +23,8 @@ async function getStreams(tmdbId, mediaType, season, episode) {
         const path = await resolveEpisodePath(BASE, series.link, season, episode, meta.seasonCounts);
         if (!path) return [];
         // the hoster redirect is gated by ALTCHA; one cookie session serves every link on this episode
-        const gate = createGate(BASE);
+        // mit Konto: Kopie der angemeldeten Session, sonst (auch bei fehlgeschlagenem Login) anonym
+        const gate = createGate(BASE, Object.assign({}, auth && await session(BASE, auth)));
         const epUrl = BASE + path;
         const { html, csrf } = await gate.episode(epUrl);
         const $ = load(html);
@@ -47,4 +49,21 @@ async function getStreams(tmdbId, mediaType, season, episode) {
     return [];
 }
 
-module.exports = provider(getStreams);
+module.exports = {
+    // options.auth = { email, password } (nur der Addon-Server übergibt das)
+    getStreams(tmdbId, mediaType, season, episode, options) {
+        const auth = options && options.auth;
+        return provider((t, m, s, e) => getStreams(t, m, s, e, auth)).getStreams(tmdbId, mediaType, season, episode);
+    },
+    // Für den Login-Test auf der Konfigurationsseite
+    async testLogin(email, password) {
+        let ok = false, error = null;
+        // über provider(), damit die Deadline aus shared/http.js neu gesetzt wird
+        await provider(async () => {
+            try { ok = await createGate(BASE).login(email, password); } catch (e) { error = e; }
+            return [];
+        }).getStreams();
+        if (error) throw error;
+        return ok;
+    },
+};

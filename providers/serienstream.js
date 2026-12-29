@@ -612,8 +612,7 @@ function solvePow(salt, challenge, max) {
 }
 
 // src/serienstream/gate.js
-function createGate(base) {
-  const jar = {};
+function createGate(base, jar = {}) {
   const cookieStr = () => Object.entries(jar).map(([k, v]) => k + "=" + v).join("; ");
   const harvest = (res) => {
     const list = typeof res.headers.getSetCookie === "function" ? res.headers.getSetCookie() : (res.headers.get("set-cookie") || "").split(/,(?=\s*[\w-]+=)/).filter(Boolean);
@@ -641,6 +640,22 @@ function createGate(base) {
     });
   }
   return {
+    // Laravel-Formularlogin: CSRF-Token von GET /login, dann POST. Erfolg = Redirect weg von /login.
+    login(email, password) {
+      return __async(this, null, function* () {
+        const page = yield walk(base + "/login", {}, "GET");
+        const csrf = page.ok ? ((yield page.text()).match(/name="_token" value="([^"]+)"/) || [])[1] : "";
+        if (!csrf) throw new Error(`Login-Seite nicht lesbar (HTTP ${page.status})`);
+        const res = yield walk(
+          base + "/login",
+          { Referer: base + "/login", Origin: base, "Content-Type": "application/x-www-form-urlencoded" },
+          "POST",
+          `_token=${encodeURIComponent(csrf)}&email=${encodeURIComponent(email)}&password=${encodeURIComponent(password)}`
+        );
+        const loc = res.headers.get("location");
+        return !!loc && [302, 303].includes(res.status) && !/\/login/.test(loc);
+      });
+    },
     // GET the episode page keeping its cookies; return the html and the CSRF token for POST /r
     episode(epUrl) {
       return __async(this, null, function* () {
@@ -686,9 +701,33 @@ function createGate(base) {
   };
 }
 
+// src/serienstream/login.js
+var TTL_MS = 60 * 60 * 1e3;
+var FAIL_TTL_MS = 5 * 60 * 1e3;
+var sessions = /* @__PURE__ */ new Map();
+function session(base, auth) {
+  const key = auth.email + "\n" + auth.password;
+  let s = sessions.get(key);
+  if (!s || Date.now() > s.until) {
+    const jar = {};
+    s = { until: Date.now() + TTL_MS };
+    s.jar = createGate(base, jar).login(auth.email, auth.password).then((ok) => {
+      if (!ok) throw new Error("Login abgelehnt");
+      return jar;
+    }).catch((e) => {
+      console.error(`[Serienstream] ${e.message}`);
+      s.until = Date.now() + FAIL_TTL_MS;
+      return null;
+    });
+    if (sessions.size >= 100) sessions.clear();
+    sessions.set(key, s);
+  }
+  return s.jar;
+}
+
 // src/serienstream/index.js
 var BASE = "https://serienstream.to";
-function getStreams(tmdbId, mediaType, season, episode) {
+function getStreams(tmdbId, mediaType, season, episode, auth) {
   return __async(this, null, function* () {
     if (mediaType !== "tv" || season == null || episode == null) return [];
     try {
@@ -703,7 +742,7 @@ function getStreams(tmdbId, mediaType, season, episode) {
       if (!series) return [];
       const path = yield resolveEpisodePath(BASE, series.link, season, episode, meta.seasonCounts);
       if (!path) return [];
-      const gate = createGate(BASE);
+      const gate = createGate(BASE, Object.assign({}, auth && (yield session(BASE, auth))));
       const epUrl = BASE + path;
       const { html, csrf } = yield gate.episode(epUrl);
       const $ = load(html);
@@ -732,4 +771,26 @@ function getStreams(tmdbId, mediaType, season, episode) {
     return [];
   });
 }
-module.exports = provider(getStreams);
+module.exports = {
+  // options.auth = { email, password } (nur der Addon-Server übergibt das)
+  getStreams(tmdbId, mediaType, season, episode, options) {
+    const auth = options && options.auth;
+    return provider((t, m, s, e) => getStreams(t, m, s, e, auth)).getStreams(tmdbId, mediaType, season, episode);
+  },
+  // Für den Login-Test auf der Konfigurationsseite
+  testLogin(email, password) {
+    return __async(this, null, function* () {
+      let ok = false, error = null;
+      yield provider(() => __async(null, null, function* () {
+        try {
+          ok = yield createGate(BASE).login(email, password);
+        } catch (e) {
+          error = e;
+        }
+        return [];
+      })).getStreams();
+      if (error) throw error;
+      return ok;
+    });
+  }
+};

@@ -6,8 +6,7 @@ import { solvePow } from './pow.js';
 // any cf-turnstile-response. Solve SHA256(salt + n) == challenge (n <= maxnumber; ~100k crypto-js hashes < 0.4 s).
 // The DDoS-Guard + Laravel session cookies must persist across episode GET -> verify-init -> POST /r, and Nuvio's
 // fetch has no cookie jar, so carry them by hand and follow redirects manually to keep every hop's Set-Cookie.
-export function createGate(base) {
-    const jar = {};
+export function createGate(base, jar = {}) {
     const cookieStr = () => Object.entries(jar).map(([k, v]) => k + '=' + v).join('; ');
     const harvest = res => {
         const list = typeof res.headers.getSetCookie === 'function' ? res.headers.getSetCookie()
@@ -27,6 +26,16 @@ export function createGate(base) {
         return res;
     }
     return {
+        // Laravel-Formularlogin: CSRF-Token von GET /login, dann POST. Erfolg = Redirect weg von /login.
+        async login(email, password) {
+            const page = await walk(base + '/login', {}, 'GET');
+            const csrf = page.ok ? ((await page.text()).match(/name="_token" value="([^"]+)"/) || [])[1] : '';
+            if (!csrf) throw new Error(`Login-Seite nicht lesbar (HTTP ${page.status})`);
+            const res = await walk(base + '/login', { Referer: base + '/login', Origin: base, 'Content-Type': 'application/x-www-form-urlencoded' }, 'POST',
+                `_token=${encodeURIComponent(csrf)}&email=${encodeURIComponent(email)}&password=${encodeURIComponent(password)}`);
+            const loc = res.headers.get('location');
+            return !!loc && [302, 303].includes(res.status) && !/\/login/.test(loc);
+        },
         // GET the episode page keeping its cookies; return the html and the CSRF token for POST /r
         async episode(epUrl) {
             const res = await walk(epUrl, {}, 'GET');

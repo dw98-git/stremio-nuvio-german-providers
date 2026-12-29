@@ -29,6 +29,23 @@ Das komplette Scraping-JavaScript und der optionale Stream-Proxy laufen auf **de
 
 ---
 
+## Serienstream-Konto (optional)
+
+Auf `/configure` kannst du E-Mail und Passwort deines Serienstream-Kontos hinterlegen. Der Server prüft die Anmeldung und legt die Daten **AES-256-GCM-verschlüsselt** in deine Addon-URL.
+
+- Voraussetzung: festes `PROXY_SECRET` in der `.env`. Änderst du es, musst du dich neu anmelden.
+- Danach die neue URL in Stremio / Nuvio installieren.
+- Wer die URL kennt, nutzt dein Konto mit, kann das Passwort aber nicht auslesen.
+- Schlägt die Anmeldung beim Abruf fehl, sucht das Addon anonym weiter.
+
+## Automatischer Upstream-Sync (Fork)
+
+`.github/workflows/sync-upstream.yml` merged täglich `consti75/stremio-nuvio-german-providers` nach `main`. In Forks musst du Workflows einmalig unter **Actions** aktivieren. Bei einem Konflikt schlägt der Lauf fehl und `main` bleibt unverändert. GitHub pausiert geplante Workflows nach 60 Tagen ohne Repo-Aktivität.
+
+Dein Server aktualisiert sich dadurch nicht selbst, dafür weiterhin `git pull && docker compose up -d --build`.
+
+---
+
 ## Schnellstart (Self-Hosting mit Docker)
 
 ### Voraussetzungen

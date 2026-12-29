@@ -8,12 +8,14 @@
 //   GET  /manifest.json                         default addon manifest
 //   GET  /c/{cfg}/manifest.json                 per-URL configured manifest
 //   GET  /{hybrid|direct|proxy}/manifest.json   mode shortcut manifests
+//   POST /api/serienstream/login                check credentials, return them encrypted for the config URL
 //   GET  /stream/{type}/{id}.json               stream results (also under /c/{cfg} or /{mode})
 //   GET|HEAD /p/{id}.{ext}                      short registered proxy URL
 //   GET|HEAD /ps/{payload}.{sig}.{ext}          stateless HMAC-signed proxy URL (HLS segments)
 //   GET  /health                                liveness + config summary
 
 const http = require('http');
+const { createHash } = require('crypto');
 
 const { loadProviders, providersForType } = require('./lib/providers');
 const { parseVideoId, resolveTmdbId } = require('./lib/ids');
@@ -37,6 +39,8 @@ const {
     decodeConfig,
     renderConfigurePage,
 } = require('./lib/config');
+
+const { loginAvailable, sealLogin, openLogin } = require('./lib/login');
 
 installTmdbAuth();
 
@@ -355,7 +359,7 @@ function formatStreams(rawList, metaMap, cfg, baseUrl) {
 // ---------------------------------------------------------------------------
 // Stream handling
 // ---------------------------------------------------------------------------
-async function fetchStreamsAndMeta(type, rawId) {
+async function fetchStreamsAndMeta(type, rawId, cfg) {
     const mediaType = (type === 'series' || type === 'tv') ? 'tv' : 'movie';
     const { prefix, id, season, episode } = parseVideoId(rawId);
 
@@ -365,7 +369,10 @@ async function fetchStreamsAndMeta(type, rawId) {
         return { raw: [], metaMap: new Map() };
     }
 
-    const cacheKey = mediaType + ':' + tmdbId + ':' + (season == null ? '' : season) + ':' + (episode == null ? '' : episode);
+    const auth = openLogin(cfg.sslogin);
+    // Ergebnisse mit Konto getrennt cachen
+    const account = auth ? ':' + createHash('sha256').update(auth.email + '\n' + auth.password).digest('hex').slice(0, 16) : '';
+    const cacheKey = mediaType + ':' + tmdbId + ':' + (season == null ? '' : season) + ':' + (episode == null ? '' : episode) + account;
     if (CACHE_TTL_SECONDS > 0) {
         const cached = streamCache.get(cacheKey);
         if (cached) {
@@ -384,7 +391,7 @@ async function fetchStreamsAndMeta(type, rawId) {
 
     const results = new Array(active.length).fill(null);
     const jobs = active.map((p, i) =>
-        p.mod.getStreams(tmdbId, mediaType, season, episode)
+        p.mod.getStreams(tmdbId, mediaType, season, episode, p.id === 'serienstream' && auth ? { auth } : undefined)
             .then(s => { results[i] = Array.isArray(s) ? s : []; })
             .catch(e => { results[i] = []; console.error('[provider ' + p.id + '] ' + e.message); })
     );
@@ -440,6 +447,49 @@ function sendHtml(res, code, html) {
     res.end(html);
 }
 
+// Begrenzt Login-Versuche, damit die Instanz nicht zum Durchprobieren von Passwörtern taugt.
+const loginAttempts = [];
+
+function handleLogin(req, res) {
+    const reply = (code, obj) => {
+        res.writeHead(code, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
+        res.end(JSON.stringify(obj));
+    };
+    // JSON erzwingt bei fremden Webseiten einen CORS-Preflight, der POST nicht erlaubt
+    if (!/^application\/json\b/i.test(req.headers['content-type'] || '')) return reply(415, { error: 'JSON erwartet' });
+    let body = '';
+    req.on('data', chunk => {
+        body += chunk;
+        if (body.length > 2048) req.destroy();
+    });
+    req.on('end', async () => {
+        let email, password;
+        try { ({ email, password } = JSON.parse(body)); } catch { /* unten abgelehnt */ }
+        if (typeof email !== 'string' || typeof password !== 'string' || !email || !password || email.length > 200 || password.length > 200) {
+            return reply(400, { error: 'E-Mail und Passwort erforderlich' });
+        }
+        if (!loginAvailable()) return reply(503, { error: 'PROXY_SECRET ist nicht gesetzt' });
+        const provider = providers.find(p => p.id === 'serienstream');
+        if (!provider) return reply(404, { error: 'Serienstream ist nicht geladen' });
+        const now = Date.now();
+        while (loginAttempts.length && now - loginAttempts[0] > 10 * 60 * 1000) loginAttempts.shift();
+        if (loginAttempts.length >= 5) return reply(429, { error: 'Zu viele Versuche, bitte in 10 Minuten erneut' });
+        loginAttempts.push(now);
+        let timer;
+        try {
+            const timeout = new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('Zeitüberschreitung')), 15000); });
+            const ok = await Promise.race([provider.mod.testLogin(email, password), timeout]);
+            if (!ok) return reply(401, { error: 'Serienstream hat die Anmeldung abgelehnt' });
+            reply(200, { token: sealLogin(email, password) });
+        } catch (e) {
+            console.error('[login]', e.message);
+            reply(502, { error: 'Serienstream nicht erreichbar: ' + e.message });
+        } finally {
+            clearTimeout(timer);
+        }
+    });
+}
+
 const server = http.createServer((req, res) => {
     const method = req.method || 'GET';
     if (method === 'OPTIONS') {
@@ -451,7 +501,8 @@ const server = http.createServer((req, res) => {
         res.end();
         return;
     }
-    if (method !== 'GET' && method !== 'HEAD') {
+    const isLogin = method === 'POST' && /\/api\/serienstream\/login$/.test(req.url);
+    if (method !== 'GET' && method !== 'HEAD' && !isLogin) {
         sendJson(res, 405, { error: 'Method not allowed' });
         return;
     }
@@ -504,6 +555,12 @@ const server = http.createServer((req, res) => {
         }
     }
 
+    if (isLogin) {
+        if (routePath !== '/api/serienstream/login') sendJson(res, 404, { error: 'Not found' });
+        else handleLogin(req, res);
+        return;
+    }
+
     // Parse optional /c/<base64url-config>/... or /{hybrid|direct|proxy}/...
     let cfg = DEFAULT_CFG;
     let idSuffix = '';
@@ -531,6 +588,7 @@ const server = http.createServer((req, res) => {
             addonName: ADDON_NAME,
             version: ADDON_VERSION,
             tmdbOk: !!TMDB_API_KEY,
+            loginOk: loginAvailable(),
             providers,
             defaults: DEFAULT_CFG,
             initialCfg: cfg,
@@ -553,7 +611,7 @@ const server = http.createServer((req, res) => {
             rawId = m[2];
         }
         const baseUrl = getPublicBaseUrl(req);
-        fetchStreamsAndMeta(type, rawId)
+        fetchStreamsAndMeta(type, rawId, cfg)
             .then(({ raw, metaMap }) => {
                 const streams = formatStreams(raw, metaMap, cfg, baseUrl);
                 sendJson(res, 200, { streams });
