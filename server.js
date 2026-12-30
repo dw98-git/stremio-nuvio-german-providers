@@ -14,11 +14,18 @@
 //   GET|HEAD /ps/{payload}.{sig}.{ext}          stateless HMAC-signed proxy URL (HLS segments)
 //   GET  /health                                liveness + config summary
 
+const dns = require('dns');
 const http = require('http');
 const { createHash } = require('crypto');
 
+if (typeof dns.setDefaultResultOrder === 'function') {
+    dns.setDefaultResultOrder('ipv4first');
+}
+
+const { installEgressProxy, getEgressProxyStatus } = require('./lib/egress');
+const { installDnsFallback, probeSystemDns, getDnsFallbackStatus } = require('./lib/dnsFallback');
 const { loadProviders, providersForType } = require('./lib/providers');
-const { parseVideoId, resolveTmdbId } = require('./lib/ids');
+const { resolveMedia } = require('./lib/ids');
 const { TtlCache } = require('./lib/cache');
 const { installTmdbAuth } = require('./lib/tmdbAuth');
 const {
@@ -27,10 +34,11 @@ const {
     registerStreamUrl,
     handleProxyRequest,
     getPublicBaseUrl,
+    getProxyCacheStats,
 } = require('./lib/proxy');
 const {
-    probeStreams,
-    getRuntimeSeconds,
+    createLiveProber,
+    getMediaInfo,
     formatSize,
     formatBitrate,
 } = require('./lib/probe');
@@ -42,6 +50,10 @@ const {
 
 const { loginAvailable, sealLogin, openLogin } = require('./lib/login');
 
+// Wrap fetch for the optional outbound proxy first, so the DoH fallback below
+// layers on top of it rather than the other way round.
+installEgressProxy();
+installDnsFallback();
 installTmdbAuth();
 
 // ---------------------------------------------------------------------------
@@ -54,17 +66,18 @@ function envInt(name, fallback, min) {
 
 const PORT = envInt('PORT', 7000, 1);
 const HOST = process.env.HOST || '0.0.0.0';
-const OVERALL_TIMEOUT_MS = envInt('OVERALL_TIMEOUT_MS', 30000, 1000);
+const OVERALL_TIMEOUT_MS = envInt('OVERALL_TIMEOUT_MS', 20000, 1000);
 const CACHE_TTL_SECONDS = envInt('CACHE_TTL_SECONDS', 180, 0);
 const ADDON_ID = process.env.ADDON_ID || 'com.germanproviders.selfhosted';
 const ADDON_NAME = process.env.ADDON_NAME || 'German Providers (Self-Hosted)';
-const ADDON_VERSION = process.env.ADDON_VERSION || '1.3.1';
+const ADDON_VERSION = process.env.ADDON_VERSION || '1.5.0';
 
 const VALID_MODES = new Set(['hybrid', 'direct', 'proxy']);
 const DEFAULT_MODE = VALID_MODES.has((process.env.PROXY_MODE || '').toLowerCase())
     ? process.env.PROXY_MODE.toLowerCase()
     : 'hybrid';
 const FALLBACK_PROXY = !/^(0|false|no|off)$/i.test(process.env.FALLBACK_PROXY || 'true');
+const DEFAULT_AIOSTREAMS = /^(1|true|yes|on)$/i.test(process.env.AIOSTREAMS_FORMAT || 'false');
 const PROXY_AUTH_TOKEN = (process.env.PROXY_AUTH_TOKEN || '').trim();
 
 const TMDB_KEY_NAME = ['TMDB', 'API', 'KEY'].join('_');
@@ -73,9 +86,9 @@ globalThis[TMDB_KEY_NAME] = TMDB_API_KEY;
 
 const providers = loadProviders();
 const ALL_PROVIDER_IDS = providers.map(p => p.id);
-const DEFAULT_CFG = defaultConfig(DEFAULT_MODE, FALLBACK_PROXY, ALL_PROVIDER_IDS);
+const DEFAULT_CFG = defaultConfig(DEFAULT_MODE, FALLBACK_PROXY, ALL_PROVIDER_IDS, DEFAULT_AIOSTREAMS);
 
-// Cache stores { raw, metaMap } so every mode/config shares one scrape + probe cache.
+// Cache stores { raw, metaMap, mediaInfo } so every mode/config shares one scrape + probe cache.
 const streamCache = new TtlCache(Math.max(0, CACHE_TTL_SECONDS) * 1000, 2000);
 
 function buildManifest(cfg, idSuffix) {
@@ -87,10 +100,11 @@ function buildManifest(cfg, idSuffix) {
         version: ADDON_VERSION,
         description: 'Deutsche Filme, Serien & Anime (Modus: ' + cfg.mode +
             ', Sortierung: ' + cfg.sort +
+            (cfg.aiostreams ? ', Format: AIOStreams' : '') +
             '). Konfigurierbarer Addon-Server mit Proxy-first Hybrid, Flaggen, Auflösung, Dateigröße & Bitrate.',
         resources: ['stream'],
-        types: ['movie', 'series'],
-        idPrefixes: ['tt', 'tmdb'],
+        types: ['movie', 'series', 'anime'],
+        idPrefixes: ['tt', 'tmdb', 'kitsu', 'mal', 'anilist'],
         behaviorHints: { configurable: true, configurationRequired: false },
         language: 'de',
     };
@@ -250,27 +264,138 @@ function buildDisplay(s, absUrl, probe, deliveryLabel, isFallback, showFlags) {
     return { name, title: titleParts.join(' \u00b7 ') };
 }
 
-function buildStreamEntry(s, absUrl, probe, cfg, baseUrl, isFallback) {
+function mapLanguageForAio(lang) {
+    switch (lang.label) {
+        case 'Deutsch': return { token: 'German', line: 'DE \ud83c\udde9\ud83c\uddea' };
+        case 'Japanisch (dt. UT)': return { token: 'Japanese.GerSub', line: 'JA \ud83c\uddef\ud83c\uddf5 \u00b7 \ud83d\udcac DE \ud83c\udde9\ud83c\uddea' };
+        case 'Japanisch (engl. UT)': return { token: 'Japanese.EngSub', line: 'JA \ud83c\uddef\ud83c\uddf5 \u00b7 \ud83d\udcac EN \ud83c\uddec\ud83c\udde7' };
+        case 'Original (dt. UT)': return { token: 'GerSub', line: 'Original \u00b7 \ud83d\udcac DE \ud83c\udde9\ud83c\uddea' };
+        case 'Original (engl. UT)': return { token: 'EngSub', line: 'Original \u00b7 \ud83d\udcac EN \ud83c\uddec\ud83c\udde7' };
+        case 'OmU': return { token: 'GerSub', line: 'OmU \u00b7 \ud83d\udcac DE \ud83c\udde9\ud83c\uddea' };
+        case 'OV': return { token: 'OV', line: 'OV' };
+        case 'Englisch': return { token: 'English', line: 'EN \ud83c\uddec\ud83c\udde7' };
+        case 'Franz\u00f6sisch': return { token: 'French', line: 'FR \ud83c\uddeb\ud83c\uddf7' };
+        case 'Spanisch': return { token: 'Spanish', line: 'ES \ud83c\uddea\ud83c\uddf8' };
+        case 'Russisch': return { token: 'Russian', line: 'RU \ud83c\uddf7\ud83c\uddfa' };
+        case 'Italienisch': return { token: 'Italian', line: 'IT \ud83c\uddee\ud83c\uddf9' };
+        case 'Japanisch': return { token: 'Japanese', line: 'JA \ud83c\uddef\ud83c\uddf5' };
+        default: return { token: 'German', line: 'DE \ud83c\udde9\ud83c\uddea' };
+    }
+}
+
+function sanitizeReleaseToken(str) {
+    return String(str || '')
+        .replace(/\u00e4/g, 'ae').replace(/\u00f6/g, 'oe').replace(/\u00fc/g, 'ue').replace(/\u00df/g, 'ss')
+        .replace(/\u00c4/g, 'Ae').replace(/\u00d6/g, 'Oe').replace(/\u00dc/g, 'Ue')
+        .normalize('NFKD').replace(/[\u0300-\u036f]/g, '')
+        .replace(/['\u2019`]/g, '')
+        .replace(/&/g, 'and')
+        .replace(/[^a-zA-Z0-9]+/g, '.')
+        .replace(/^\.+|\.+$/g, '');
+}
+
+function detectSourceQuality(origTitle) {
+    const t = String(origTitle || '').replace(/[._]/g, ' ');
+    if (/\bremux\b/i.test(t)) return 'REMUX';
+    if (/\b(?:blu-?ray|bdrip|brrip)\b/i.test(t)) return 'BluRay';
+    if (/\bweb-?dl\b/i.test(t)) return 'WEB-DL';
+    if (/\bweb-?rip\b/i.test(t)) return 'WEBRip';
+    if (/\bhdtv\b/i.test(t)) return 'HDTV';
+    if (/\bdvd(?:rip)?\b/i.test(t)) return 'DVD';
+    if (/\b(?:hdcam|hdts|cam|telesync)\b/i.test(t)) return 'CAM';
+    return 'WEBRip';
+}
+
+function pad2(n) {
+    return String(n).padStart(2, '0');
+}
+
+function buildAioStreamEntry(s, absUrl, probe, finalUrl, deliveryTag, isFallback, cleanHeaders, mediaInfo) {
+    const lang = parseLanguage(s.name, s.title);
+    const aioLang = mapLanguageForAio(lang);
+    const prov = getProviderLabel(s.name);
+    const provGroup = prov.replace(/[^a-zA-Z0-9]/g, '') || 'GermanProviders';
+    const res = getResolution(s, probe);
+    const fileRes = /^4K$/i.test(res) ? '2160p' : res;
+    const fmt = getStreamFormat(absUrl);
+    const ext = fmt === 'HLS' ? '.m3u8' : '.mp4';
+    const hoster = resolveRealHoster(absUrl, s.name, s.title);
+    const sourceQuality = detectSourceQuality(s.title);
+
+    const titleToken = sanitizeReleaseToken(mediaInfo && mediaInfo.title)
+        || sanitizeReleaseToken(mediaInfo && mediaInfo.originalTitle)
+        || 'Stream';
+    const yearToken = (mediaInfo && mediaInfo.year && !titleToken.endsWith(mediaInfo.year)) ? mediaInfo.year : '';
+    const epToken = (mediaInfo && mediaInfo.mediaType === 'tv' && mediaInfo.season != null && mediaInfo.episode != null)
+        ? ('S' + pad2(mediaInfo.season) + 'E' + pad2(mediaInfo.episode))
+        : '';
+
+    const folderName = [titleToken, yearToken, epToken, aioLang.token, fileRes, sourceQuality].filter(Boolean).join('.');
+    const filename = [titleToken, yearToken, epToken, aioLang.token, fileRes, sourceQuality, fmt].filter(Boolean).join('.') + '-' + provGroup + ext;
+
+    const sizeStr = probe && probe.sizeBytes ? formatSize(probe.sizeBytes, '.') : null;
+    const bitrateStr = probe && probe.bitrateBps ? formatBitrate(probe.bitrateBps, '.') : null;
+    const infoLine = [sourceQuality, fmt, hoster, deliveryTag].filter(Boolean).join(' \u00b7 ');
+    const statsLine = [sizeStr, bitrateStr].filter(Boolean).join(' \u00b7 ');
+
+    const descLines = [
+        '\ud83d\udcc4 ' + filename,
+        infoLine ? '\ud83c\udfac ' + infoLine : '',
+        '\ud83c\udf10 ' + aioLang.line,
+        statsLine ? '\ud83d\udce6 ' + statsLine : '',
+    ].filter(Boolean);
+
+    const behaviorHints = {
+        filename,
+        folderName,
+        bingeGroup: ['german-providers', s._providerId || provGroup.toLowerCase(), fileRes || 'auto', fmt || 'stream', lang.group].join('|'),
+    };
+    if (probe && probe.sizeBytes > 0) {
+        behaviorHints.videoSize = Math.round(probe.sizeBytes);
+    }
+    if (cleanHeaders && Object.keys(cleanHeaders).length > 0) {
+        behaviorHints.notWebReady = true;
+        behaviorHints.proxyHeaders = { request: cleanHeaders };
+    }
+
+    return {
+        name: prov + (isFallback ? ' (Fallback)' : '') + '\n' + (res || fmt || 'Stream'),
+        description: descLines.join('\n'),
+        url: finalUrl,
+        behaviorHints,
+    };
+}
+
+function buildStreamEntry(s, absUrl, probe, cfg, baseUrl, isFallback, mediaInfo) {
     const cls = classifyStream(absUrl);
     if (cfg.mode === 'direct' && !isFallback) {
+        const cleanHeaders = sanitizeHeaders(s.headers);
+        if (cfg.aiostreams) {
+            return buildAioStreamEntry(s, absUrl, probe, absUrl, 'Direct', false, cleanHeaders, mediaInfo);
+        }
         const d = buildDisplay(s, absUrl, probe, '', false, cfg.flags);
         const out = { name: d.name, title: d.title, url: absUrl };
-        const cleanHeaders = sanitizeHeaders(s.headers);
         if (Object.keys(cleanHeaders).length > 0) {
             out.behaviorHints = { notWebReady: true, proxyHeaders: { request: cleanHeaders } };
         }
         return out;
     }
     if (cfg.mode === 'hybrid' && cls === 'direct-open' && !isFallback) {
+        if (cfg.aiostreams) {
+            return buildAioStreamEntry(s, absUrl, probe, absUrl, 'Direct', false, null, mediaInfo);
+        }
         const d = buildDisplay(s, absUrl, probe, 'Direkt', false, cfg.flags);
         return { name: d.name, title: d.title, url: absUrl };
     }
     const proxyUrl = registerStreamUrl(baseUrl, absUrl, s.headers);
+    if (cfg.aiostreams) {
+        return buildAioStreamEntry(s, absUrl, probe, proxyUrl, isFallback ? 'Proxy Fallback' : 'Proxy', isFallback, null, mediaInfo);
+    }
     const d = buildDisplay(s, absUrl, probe, isFallback ? '\u21bb Proxy' : 'Proxy', isFallback, cfg.flags);
     return { name: d.name, title: d.title, url: proxyUrl };
 }
 
-function formatStreams(rawList, metaMap, cfg, baseUrl) {
+function formatStreams(rawList, metaMap, cfg, baseUrl, mediaInfo) {
     const enabledProviders = new Set(cfg.providers || ALL_PROVIDER_IDS);
     const allowedLangs = new Set(cfg.langs || ['de', 'sub', 'other']);
     const langRank = g => (g === 'de' ? 0 : g === 'sub' ? 1 : 2);
@@ -287,6 +412,7 @@ function formatStreams(rawList, metaMap, cfg, baseUrl) {
         if (!allowedLangs.has(lang.group)) continue;
 
         const probe = metaMap ? metaMap.get(absUrl) : null;
+        if (probe && probe.dead) continue;
         const res = getResolution(s, probe);
         const h = resHeight(res);
         if (cfg.minRes > 0 && h > 0 && h < cfg.minRes) continue;
@@ -348,9 +474,9 @@ function formatStreams(rawList, metaMap, cfg, baseUrl) {
     const primary = [];
     const fallbacks = [];
     for (const c of candidates) {
-        primary.push(buildStreamEntry(c.s, c.absUrl, c.probe, cfg, baseUrl, false));
+        primary.push(buildStreamEntry(c.s, c.absUrl, c.probe, cfg, baseUrl, false, mediaInfo));
         if (cfg.mode === 'hybrid' && c.isDirect && cfg.fallback) {
-            fallbacks.push(buildStreamEntry(c.s, c.absUrl, c.probe, cfg, baseUrl, true));
+            fallbacks.push(buildStreamEntry(c.s, c.absUrl, c.probe, cfg, baseUrl, true, mediaInfo));
         }
     }
     return primary.concat(fallbacks);
@@ -360,39 +486,63 @@ function formatStreams(rawList, metaMap, cfg, baseUrl) {
 // Stream handling
 // ---------------------------------------------------------------------------
 async function fetchStreamsAndMeta(type, rawId, cfg) {
-    const mediaType = (type === 'series' || type === 'tv') ? 'tv' : 'movie';
-    const { prefix, id, season, episode } = parseVideoId(rawId);
-
-    const tmdbId = await resolveTmdbId(prefix, id, mediaType);
+    const requestedProviderIds = cfg.providers;
+    const { tmdbId, mediaType, season, episode, prefix, id } = await resolveMedia(rawId, type);
     if (!tmdbId) {
         log('no TMDB id for', type, rawId, '(prefix=' + prefix + ', id=' + id + ')');
-        return { raw: [], metaMap: new Map() };
+        return { raw: [], metaMap: new Map(), mediaInfo: null };
     }
 
+    const allForType = providersForType(providers, mediaType);
+    if (allForType.length === 0) {
+        log('no providers for type', mediaType);
+        return { raw: [], metaMap: new Map(), mediaInfo: null };
+    }
+
+    const wantedSet = Array.isArray(requestedProviderIds) && requestedProviderIds.length
+        ? new Set(requestedProviderIds)
+        : null;
+    const active = wantedSet ? allForType.filter(p => wantedSet.has(p.id)) : allForType;
+    if (active.length === 0) {
+        return { raw: [], metaMap: new Map(), mediaInfo: null };
+    }
+
+    const isAllForType = active.length === allForType.length;
     const auth = openLogin(cfg.sslogin);
     // Ergebnisse mit Konto getrennt cachen
     const account = auth ? ':' + createHash('sha256').update(auth.email + '\n' + auth.password).digest('hex').slice(0, 16) : '';
-    const cacheKey = mediaType + ':' + tmdbId + ':' + (season == null ? '' : season) + ':' + (episode == null ? '' : episode) + account;
+    const baseCacheKey = mediaType + ':' + tmdbId + ':' + (season == null ? '' : season) + ':' + (episode == null ? '' : episode) + account;
+    const cacheKey = isAllForType
+        ? baseCacheKey
+        : baseCacheKey + ':p=' + active.map(p => p.id).sort().join(',');
+
     if (CACHE_TTL_SECONDS > 0) {
-        const cached = streamCache.get(cacheKey);
+        // If all providers are already cached for this media, any subset can reuse it immediately
+        const cached = streamCache.get(baseCacheKey) || (!isAllForType ? streamCache.get(cacheKey) : null);
         if (cached) {
             log('cache hit', cacheKey, '(' + cached.raw.length + ' raw streams)');
             return cached;
         }
     }
 
-    const active = providersForType(providers, mediaType);
-    if (active.length === 0) {
-        log('no providers for type', mediaType);
-        return { raw: [], metaMap: new Map() };
-    }
-
-    const runtimePromise = getRuntimeSeconds(tmdbId, mediaType, season, episode).catch(() => null);
+    const mediaPromise = getMediaInfo(tmdbId, mediaType, season, episode).catch(() => null);
+    const liveProber = createLiveProber();
 
     const results = new Array(active.length).fill(null);
     const jobs = active.map((p, i) =>
         p.mod.getStreams(tmdbId, mediaType, season, episode, p.id === 'serienstream' && auth ? { auth } : undefined)
-            .then(s => { results[i] = Array.isArray(s) ? s : []; })
+            .then(s => {
+                const arr = Array.isArray(s) ? s : [];
+                results[i] = arr;
+                // Start probing immediately as each provider resolves (overlaps probing with slower providers)
+                for (const item of arr) {
+                    if (!item || !item.url) continue;
+                    const absUrl = resolveStreamUrl(item.url, item.headers, item.name);
+                    if (absUrl && /^https?:\/\//i.test(absUrl)) {
+                        liveProber.add(absUrl, item.headers);
+                    }
+                }
+            })
             .catch(e => { results[i] = []; console.error('[provider ' + p.id + '] ' + e.message); })
     );
     const started = Date.now();
@@ -414,14 +564,26 @@ async function fetchStreamsAndMeta(type, rawId, cfg) {
         }
     }
 
-    const runtimeSec = await Promise.race([runtimePromise, sleep(1500).then(() => null)]);
+    const fallbackMedia = {
+        runtimeSec: null,
+        title: null,
+        originalTitle: null,
+        year: null,
+        mediaType,
+        season,
+        episode,
+    };
+    const mediaInfo = (await Promise.race([mediaPromise, sleep(1500).then(() => null)])) || fallbackMedia;
+    const runtimeSec = mediaInfo.runtimeSec;
     const probeStart = Date.now();
-    const metaMap = await probeStreams(raw, runtimeSec);
+    const metaMap = await liveProber.finish(runtimeSec);
     const probeMs = Date.now() - probeStart;
 
-    log('streams', type, rawId, '-> tmdb', tmdbId, ':', raw.length, 'raw in', scrapeMs + 'ms + probe', probeMs + 'ms (probed=' + metaMap.size + ', rt=' + (runtimeSec || '-') + 's)');
+    let deadCount = 0;
+    for (const v of metaMap.values()) { if (v && v.dead) deadCount++; }
+    log('streams', type, rawId, '-> tmdb', tmdbId, ':', raw.length, 'raw in', scrapeMs + 'ms + probeWait', probeMs + 'ms (probed=' + metaMap.size + (deadCount ? ', dead=' + deadCount : '') + ', providers=' + active.length + '/' + allForType.length + ', rt=' + (runtimeSec || '-') + 's)');
 
-    const entry = { raw, metaMap };
+    const entry = { raw, metaMap, mediaInfo };
     if (CACHE_TTL_SECONDS > 0 && raw.length > 0) streamCache.set(cacheKey, entry);
     return entry;
 }
@@ -535,10 +697,14 @@ const server = http.createServer((req, res) => {
             version: ADDON_VERSION,
             mode: DEFAULT_MODE,
             fallbackProxy: FALLBACK_PROXY,
+            aiostreamsFormat: DEFAULT_AIOSTREAMS,
             providers: providers.length,
             tmdbKey: TMDB_API_KEY ? 'configured' : 'missing',
             cacheTtlSeconds: CACHE_TTL_SECONDS,
             proxyAuth: PROXY_AUTH_TOKEN ? 'enabled' : 'off',
+            dnsFallback: getDnsFallbackStatus(),
+            egressProxy: getEgressProxyStatus(),
+            proxyCache: getProxyCacheStats(),
             uptimeSeconds: Math.round(process.uptime()),
         });
         return;
@@ -612,8 +778,8 @@ const server = http.createServer((req, res) => {
         }
         const baseUrl = getPublicBaseUrl(req);
         fetchStreamsAndMeta(type, rawId, cfg)
-            .then(({ raw, metaMap }) => {
-                const streams = formatStreams(raw, metaMap, cfg, baseUrl);
+            .then(({ raw, metaMap, mediaInfo }) => {
+                const streams = formatStreams(raw, metaMap, cfg, baseUrl, mediaInfo);
                 sendJson(res, 200, { streams });
             })
             .catch(e => {
@@ -631,12 +797,18 @@ const server = http.createServer((req, res) => {
 
 server.listen(PORT, HOST, () => {
     log('German Providers addon server v' + ADDON_VERSION + ' listening on ' + HOST + ':' + PORT);
-    log('mode=' + DEFAULT_MODE + ', fallbackProxy=' + FALLBACK_PROXY + ', proxyAuth=' + (PROXY_AUTH_TOKEN ? 'on' : 'off'));
+    log('mode=' + DEFAULT_MODE + ', fallbackProxy=' + FALLBACK_PROXY + ', aiostreamsFormat=' + DEFAULT_AIOSTREAMS + ', proxyAuth=' + (PROXY_AUTH_TOKEN ? 'on' : 'off'));
     log('providers loaded: ' + providers.length + ' [' + providers.map(p => p.id).join(', ') + ']');
+    const egress = getEgressProxyStatus();
+    if (egress.enabled) {
+        log('egress proxy: ' + egress.kind + ' ' + egress.proxy + ' (from ' + egress.source + ')' +
+            (egress.noProxy ? ', bypass: ' + egress.noProxy.join(',') : ''));
+    }
     if (!TMDB_API_KEY) {
         console.warn('*** TMDB_API_KEY is not set — stream lookups will return no results. ***');
     }
     log('configure: http://' + HOST + ':' + PORT + '/configure');
+    probeSystemDns(log).catch(() => {});
 });
 
 for (const sig of ['SIGINT', 'SIGTERM']) {

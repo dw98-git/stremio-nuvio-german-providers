@@ -21,17 +21,24 @@ var __async = (__this, __arguments, generator) => {
 
 // shared/http.js
 var UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
-var DEADLINE_MS = 25e3;
+var DEADLINE_MS = 18e3;
+var REQUEST_TIMEOUT_MS = 6e3;
 var running = 0;
 var idle = [];
 var deadline = Infinity;
 function send(url, opts) {
-  if (Date.now() > deadline) return Promise.reject(new Error(`deadline reached, skipped ${url}`));
+  const remaining = deadline - Date.now();
+  if (remaining <= 0) return Promise.reject(new Error(`deadline reached, skipped ${url}`));
   running++;
   const done = () => {
     if (--running === 0) idle.splice(0).forEach((resolve) => resolve());
   };
-  return fetch(url, opts).then((res) => {
+  const reqOpts = opts ? Object.assign({}, opts) : {};
+  if (!reqOpts.signal && typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function") {
+    const timeoutMs = Number.isFinite(remaining) ? Math.max(500, Math.min(REQUEST_TIMEOUT_MS, remaining)) : REQUEST_TIMEOUT_MS;
+    reqOpts.signal = AbortSignal.timeout(timeoutMs);
+  }
+  return fetch(url, reqOpts).then((res) => {
     done();
     return res;
   }, (err) => {
@@ -80,7 +87,9 @@ function provider(getStreams2) {
         try {
           streams = (yield getStreams2(tmdbId, mediaType, season, episode)) || [];
         } catch (e) {
-          console.error(e.message);
+          const c = e && e.cause;
+          const detail = c ? c.code || c.message || "" : "";
+          console.error(detail && detail !== e.message ? `${e.message} (${detail})` : e.message);
         }
         if (running) yield new Promise((resolve) => idle.push(resolve));
         const rank = (lang) => lang === "Deutsch" ? 0 : /dt\. UT|OmU/.test(lang) ? 1 : 2;
@@ -220,13 +229,24 @@ function jwplayer(script, base) {
 
 // shared/extractors/hosters.js
 var CryptoJS = require("crypto-js");
+function voeFetch(url, headers) {
+  return __async(this, null, function* () {
+    try {
+      return yield fetchPage(url, headers);
+    } catch (e) {
+      if (!/\bHTTP 503\b/.test(String(e && e.message))) throw e;
+      yield new Promise((r) => setTimeout(r, 400 + Math.floor(Math.random() * 500)));
+      return fetchPage(url, headers);
+    }
+  });
+}
 function voe(url, referer) {
   return __async(this, null, function* () {
-    let html = yield fetchPage(url, { Referer: referer || url });
+    let html = yield voeFetch(url, { Referer: referer || url });
     const redirect = html.match(/window\.location\.href\s*=\s*'([^']+)';/);
     if (redirect) {
       url = redirect[1];
-      html = yield fetchPage(url, { Referer: referer || url });
+      html = yield voeFetch(url, { Referer: referer || url });
     }
     const json = (html.match(/<script type="application\/json">([\s\S]*?)<\/script>/) || [])[1];
     if (!json) return [];
@@ -358,7 +378,7 @@ function sniff(url, referer) {
     const html = yield fetchPage(url, { Referer: referer || url });
     if (html.includes("/pass_md5/")) return dood(url);
     if (html.includes('"/api/stream"') && html.includes("filecode")) {
-      const d = yield getJson(origin(url) + "/api/stream", { method: "POST", body: JSON.stringify({ filecode: url.split("/").filter(Boolean).pop(), device: "web" }), headers: { "Content-Type": "application/json", Referer: url } });
+      const d = yield getJson(origin(url) + "/api/stream", { method: "POST", body: JSON.stringify({ filecode: url.split("?")[0].split("/").filter(Boolean).pop(), device: "web" }), headers: { "Content-Type": "application/json", Referer: url } });
       return d.streaming_url ? [{ url: d.streaming_url, quality: "auto", headers: { Referer: origin(url) + "/" } }] : [];
     }
     const blob = (html.match(/id="token-blob"[^>]*>([^<]*)</) || [])[1];
@@ -408,7 +428,7 @@ function extract(url) {
     );
     if (!res.ok) throw new Error(`MediaFlow HTTP ${res.status}`);
     const data = yield res.json();
-    return [{ url: data.destination_url, quality: "auto", headers: data.request_headers || {} }];
+    return [{ url: data.destination_url + "#.mp4", quality: "auto", headers: data.request_headers || {} }];
   });
 }
 function viaMediaFlow(url) {
@@ -433,7 +453,8 @@ function viaMediaFlow(url) {
     return streams.map((s) => Object.assign({}, s));
   });
 }
-var BLOCKED = ["dood", "d000d.com", "vide0.net", "dsvplay.com", "dooodster.com", "doods.pro", "playmogo.com", "d0000d.com", "ds2play.com", "doodstream.com", "do7go.com"];
+var DOOD = ["dood", "d000d.com", "vide0.net", "dsvplay.com", "dooodster.com", "doods.pro", "playmogo.com", "d0000d.com", "ds2play.com", "ds2video.com", "doodstream.com", "do7go.com", "myvidplay.com"];
+var BLOCKED = ["netu.tv", "hqq.tv", "hqq.to", "waaw.to", "byse", "goodstream.uno", "streamtapeadblock.art", "streamtapeadblockuser.xyz"];
 var hostOf = (url) => (url.match(/^https?:\/\/(?:www\.)?([^/:?#]+)/i) || [])[1] || "";
 var listed = (host, names) => names.some((n) => host === n || !n.includes(".") && host.includes(n));
 function decoderFor(url) {
@@ -444,13 +465,15 @@ function resolveEmbed(url, referer) {
   return __async(this, null, function* () {
     if (!url) return [];
     if (url.startsWith("//")) url = "https:" + url;
-    const dood2 = listed(hostOf(url), BLOCKED);
-    if (dood2 && !mediaFlow()) return [];
+    const dood2 = listed(hostOf(url), DOOD);
+    if (listed(hostOf(url), BLOCKED) || dood2 && !mediaFlow()) return [];
     try {
       const host = url.split("/")[2].replace(/^www\./, "");
       return (yield (dood2 ? viaMediaFlow : decoderFor(url))(url, referer)).filter((s) => s.url).map((s) => Object.assign(s, { host }));
     } catch (e) {
-      console.error(`[extractor] ${url}: ${e.message}`);
+      const c = e && e.cause;
+      const detail = c ? c.code || c.message || "" : "";
+      console.error(`[extractor] ${url}: ${e.message}${detail && detail !== e.message ? ` (${detail})` : ""}`);
       return [];
     }
   });
@@ -466,20 +489,38 @@ function pickSeries(items, meta, base) {
     return hits[0] || null;
   });
 }
-function resolveEpisodePath(base, link, season, episode, seasonCounts) {
-  return __async(this, null, function* () {
+function resolveEpisodePath(_0, _1, _2, _3, _4) {
+  return __async(this, arguments, function* (base, link, season, episode, seasonCounts, opts = {}) {
     const counts = seasonCounts || {};
-    const haveCounts = Object.keys(counts).some((k) => +k >= 1 && counts[k] > 0);
+    const tmdbSeasons = Object.keys(counts).map(Number).filter((n) => n >= 1 && counts[n] > 0).sort((a, b) => a - b);
+    const haveCounts = tmdbSeasons.length > 0;
     if (!haveCounts && season > 1) return `${link}/staffel-${season}/episode-${episode}`;
-    let abs = episode;
-    for (let n = 1; n < season; n++) abs += counts[n] || 0;
-    const seriesHtml = yield getText(base + link).catch(() => "");
+    const seriesHtml = yield getText(base + link).catch(() => null);
+    if (seriesHtml == null) return `${link}/staffel-${season}/episode-${episode}`;
     const staffeln = [...new Set((seriesHtml.match(new RegExp(`${link}/staffel-(\\d+)`, "g")) || []).map((m) => Number(m.match(/staffel-(\d+)$/)[1])))].filter((s) => s >= 1).sort((a, b) => a - b);
     if (!staffeln.length) return `${link}/staffel-${season}/episode-${episode}`;
+    const epCountFor = (s) => __async(null, null, function* () {
+      const html = yield getText(`${base}${link}/staffel-${s}`).catch(() => null);
+      if (html == null) return null;
+      return new Set(html.match(new RegExp(`${link}/staffel-${s}/episode-\\d+`, "g")) || []).size;
+    });
+    const sameSeasonCount = haveCounts && staffeln.length === tmdbSeasons.length;
+    if ((opts.preferDirect || sameSeasonCount) && staffeln.includes(season)) {
+      const directCount = yield epCountFor(season);
+      if (directCount == null) return null;
+      if (episode >= 1 && episode <= directCount) {
+        return `${link}/staffel-${season}/episode-${episode}`;
+      }
+      const tmdbSeasonLen = counts[season] || 0;
+      if (!haveCounts || sameSeasonCount || tmdbSeasonLen > 0 && tmdbSeasonLen <= directCount + 2) {
+        return null;
+      }
+    }
+    let abs = episode;
+    for (let n = 1; n < season; n++) abs += counts[n] || 0;
     for (const s of staffeln) {
-      const html = yield getText(`${base}${link}/staffel-${s}`).catch(() => "");
-      const count = new Set(html.match(new RegExp(`${link}/staffel-${s}/episode-\\d+`, "g"))).size;
-      if (!count) continue;
+      const count = yield epCountFor(s);
+      if (count == null || count === 0) return null;
       if (abs <= count) return `${link}/staffel-${s}/episode-${abs}`;
       abs -= count;
     }
@@ -742,46 +783,77 @@ function createGate(base, jar = {}) {
 }
 
 // src/aniworld/index.js
-var BASE = "https://aniworld.to";
+var BASES = ["https://aniworld.to", "https://aniworld.cc", "http://186.2.175.111"];
+var activeBaseIdx = 0;
 var LANG = { 1: "Deutsch", 3: "Japanisch, dt. UT", 2: "Japanisch, engl. UT" };
 var clean = (s) => String(s || "").replace(/<[^>]+>/g, "").replace(/&amp;/g, "&").replace(/&#0?39;/g, "'").replace(/&quot;/g, '"').replace(/\s+/g, " ").trim();
 function searchPage(term, type) {
   return __async(this, null, function* () {
-    return load(yield getText(`${BASE}/suche?term=${encodeURIComponent(term)}&type=${type}`, { headers: { Referer: `${BASE}/suche` } }));
+    let lastErr = null;
+    for (let offset = 0; offset < BASES.length; offset++) {
+      const idx = (activeBaseIdx + offset) % BASES.length;
+      const base = BASES[idx];
+      try {
+        const html = yield getText(`${base}/suche?term=${encodeURIComponent(term)}&type=${type}`, { headers: { Referer: `${base}/suche` } });
+        activeBaseIdx = idx;
+        return { base, $: load(html) };
+      } catch (e) {
+        lastErr = e;
+      }
+    }
+    throw lastErr || new Error("all AniWorld endpoints failed");
   });
 }
 function searchShows(term) {
   return __async(this, null, function* () {
-    const $ = yield searchPage(term, "shows");
-    return all($, "a.show-cover").map((a) => ({ link: a.attr("href"), title: clean($("img", a).attr("alt")) })).filter((i) => /^\/anime\/[^/]+$/.test(i.link || ""));
+    const { base, $ } = yield searchPage(term, "shows");
+    const items = all($, "a.show-cover").map((a) => ({ link: a.attr("href"), title: clean($("img", a).attr("alt")) })).filter((i) => /^\/anime\/[^/]+$/.test(i.link || ""));
+    return { base, items };
   });
 }
 function searchEpisodes(term) {
   return __async(this, null, function* () {
-    const $ = yield searchPage(term, "episodes");
-    return all($, "a.search-row").map((a) => ({ link: a.attr("href"), title: clean($(".search-row__title", a).html()) }));
+    const { base, $ } = yield searchPage(term, "episodes");
+    const items = all($, "a.search-row").map((a) => ({ link: a.attr("href"), title: clean($(".search-row__title", a).html()) }));
+    return { base, items };
   });
 }
 var queries = (titles, part) => [].concat(...titles.map((t) => [t, part(t.split(/\s[-–:]\s|:\s/))])).filter((x, i, a) => x && x.length > 3 && a.indexOf(x) === i);
 function findSeries(meta, part) {
   return __async(this, null, function* () {
+    let base = null;
     for (const term of queries(meta.titles, part)) {
-      const series = yield pickSeries(yield searchShows(term), meta, BASE);
-      if (series) return series;
+      const res = yield searchShows(term);
+      base = res.base;
+      const series = yield pickSeries(res.items, meta, base);
+      if (series) return { base, series };
     }
-    return bySlug(BASE, "/anime/", meta);
+    if (base) {
+      const slug = yield bySlug(base, "/anime/", meta);
+      return slug ? { base, series: slug } : null;
+    }
+    for (let offset = 0; offset < BASES.length; offset++) {
+      const idx = (activeBaseIdx + offset) % BASES.length;
+      const slug = yield bySlug(BASES[idx], "/anime/", meta);
+      if (slug) {
+        activeBaseIdx = idx;
+        return { base: BASES[idx], series: slug };
+      }
+    }
+    return null;
   });
 }
 function findMovie(meta) {
   return __async(this, null, function* () {
     const last = (p) => p[p.length - 1];
-    const series = yield findSeries(meta, last);
-    if (series) return series.link + "/staffel-1/episode-1";
+    const found = yield findSeries(meta, last);
+    if (found) return { base: found.base, path: found.series.link + "/staffel-1/episode-1" };
     const wanted = meta.titles.map(norm);
     for (const term of queries(meta.titles, last)) {
-      const films = (yield searchEpisodes(term)).filter((i) => /^\/anime\/[^/]+\/staffel-0\/episode-\d+$/.test(i.link || ""));
+      const res = yield searchEpisodes(term);
+      const films = res.items.filter((i) => /^\/anime\/[^/]+\/staffel-0\/episode-\d+$/.test(i.link || ""));
       const film = films.find((i) => wanted.includes(norm(i.title))) || films.find((i) => norm(i.title).includes(norm(term)));
-      if (film) return film.link;
+      if (film) return { base: res.base, path: film.link };
     }
     return null;
   });
@@ -790,15 +862,24 @@ function getStreams(tmdbId, mediaType, season, episode) {
   return __async(this, null, function* () {
     try {
       const meta = yield getMeta(tmdbId, mediaType);
+      let base = BASES[activeBaseIdx];
       let path = null;
-      if (mediaType === "movie") path = yield findMovie(meta);
-      else if (season != null && episode != null) {
-        const series = yield findSeries(meta, (p) => p[0]);
-        if (series) path = yield resolveEpisodePath(BASE, series.link, season, episode, meta.seasonCounts);
+      if (mediaType === "movie") {
+        const hit = yield findMovie(meta);
+        if (hit) {
+          base = hit.base;
+          path = hit.path;
+        }
+      } else if (season != null && episode != null) {
+        const found = yield findSeries(meta, (p) => p[0]);
+        if (found) {
+          base = found.base;
+          path = yield resolveEpisodePath(base, found.series.link, season, episode, meta.seasonCounts);
+        }
       }
       if (!path) return [];
-      const gate = createGate(BASE);
-      const epUrl = BASE + path;
+      const gate = createGate(base);
+      const epUrl = base + path;
       const { html } = yield gate.episode(epUrl);
       const $ = load(html);
       const links = all($, "button[data-play-url]").filter((b) => b.attr("data-provider-name") !== "Anbieter").map((b) => ({

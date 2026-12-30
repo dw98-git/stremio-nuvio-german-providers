@@ -23,7 +23,8 @@ COPY LICENSE ./
 # The server reads its config from the environment. PORT is the only one that
 # matters for networking; TMDB_API_KEY is required for real results.
 ENV PORT=7000 \
-    NODE_ENV=production
+    NODE_ENV=production \
+    UV_THREADPOOL_SIZE=16
 
 EXPOSE 7000
 

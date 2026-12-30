@@ -39,12 +39,14 @@ assert.deepStrictEqual(jwplayer('sources: [{file:"/v.mp4",label:"720p"}]', 'http
     assert.deepStrictEqual(named.map(s => s.url.slice(-1)), ['5', '1', '2', '3', '4']);
     assert.strictEqual(named[2].title, 'voe.sx · Original, dt. UT');
 
-    // Dood only ever answers with a Cloudflare challenge, so it must not cost a request
+    // Dood and Netu only ever answer with Cloudflare/CAPTCHA challenges, so they must not cost a request
     let asked = 0;
     globalThis.fetch = async () => { asked++; return { ok: false, status: 403 }; };
     const { resolveEmbed } = require('./node_modules/.cache/check/extractors/index.js');
     assert.deepStrictEqual(await resolveEmbed('https://dood.to/e/abc', 'https://x.example/'), []);
     assert.deepStrictEqual(await resolveEmbed('//playmogo.com/e/abc', 'https://x.example/'), []);
+    assert.deepStrictEqual(await resolveEmbed('https://ds2video.com/d/abc', 'https://x.example/'), []);
+    assert.deepStrictEqual(await resolveEmbed('https://netu.tv/f/abc', 'https://x.example/'), []);
     assert.strictEqual(asked, 0);
 
     // mit MEDIAFLOW_URL (nur Server) wird Dood über MediaFlow aufgelöst
@@ -54,26 +56,29 @@ assert.deepStrictEqual(jwplayer('sources: [{file:"/v.mp4",label:"720p"}]', 'http
         return { ok: true, json: async () => ({ destination_url: 'https://cdn.example/x?token=1', request_headers: { referer: 'https://playmogo.com/' } }) };
     };
     assert.deepStrictEqual(await resolveEmbed('https://vide0.net/e/abc', 'https://x.example/'),
-        [{ url: 'https://cdn.example/x?token=1', quality: 'auto', headers: { referer: 'https://playmogo.com/' }, host: 'vide0.net' }]);
+        [{ url: 'https://cdn.example/x?token=1#.mp4', quality: 'auto', headers: { referer: 'https://playmogo.com/' }, host: 'vide0.net' }]);
     // eine langsame Auflösung hält die Antwort nicht auf und steht beim nächsten Abruf bereit
     process.env.MEDIAFLOW_WAIT_MS = '10';
     globalThis.fetch = () => new Promise(resolve => setTimeout(resolve, 60, { ok: true, json: async () => ({ destination_url: 'https://cdn.example/slow' }) }));
     assert.deepStrictEqual(await resolveEmbed('https://vide0.net/e/slow', 'https://x.example/'), []);
     await new Promise(resolve => setTimeout(resolve, 100));
-    assert.strictEqual((await resolveEmbed('https://vide0.net/e/slow', 'https://x.example/'))[0].url, 'https://cdn.example/slow');
+    assert.strictEqual((await resolveEmbed('https://vide0.net/e/slow', 'https://x.example/'))[0].url, 'https://cdn.example/slow#.mp4');
     delete process.env.MEDIAFLOW_WAIT_MS;
     delete process.env.MEDIAFLOW_URL;
 
     // TMDB and the sites cut seasons differently -> resolve by absolute episode position.
     esbuild.buildSync({ entryPoints: ['src/serienstream/common.js'], outfile: 'node_modules/.cache/check/common.js', bundle: true, format: 'cjs', platform: 'neutral' });
     const { resolveEpisodePath } = require('./node_modules/.cache/check/common.js');
-    // site "x": Re:ZERO-style, staffeln of 25/25/16/19 (85 total); site "y": Demon Slayer-style 26/18/11/8 (63)
-    const siteCounts = { x: [25, 25, 16, 19], y: [26, 18, 11, 8] };
+    // site "x": Re:ZERO-style, staffeln of 25/25/16/19 (85 total); site "y": Demon Slayer-style 26/18/11/8 (63);
+    // site "z": Superstore-style on serienstream.to: 11/21/22/22/21/15 vs TMDB 11/22/22/22/21/15 (Olympics special in S2)
+    const siteCounts = { x: [25, 25, 16, 19], y: [26, 18, 11, 8], z: [11, 21, 22, 22, 21, 15] };
+    let failSeasonFetch = false;
     globalThis.fetch = async url => {
-        const m = url.match(/\/anime\/([xy])(?:\/staffel-(\d+))?$/);
+        const m = url.match(/\/anime\/([xyz])(?:\/staffel-(\d+))?$/);
         const site = m[1];
         if (!m[2]) return { ok: true, text: async () => siteCounts[site].map((_, i) => `<a href="/anime/${site}/staffel-${i + 1}">S${i + 1}</a>`).join('') };
         const s = Number(m[2]);
+        if (failSeasonFetch && s === 1) return { ok: false, status: 503 };
         const row = i => `<a href="/anime/${site}/staffel-${s}/episode-${i + 1}">${i + 1}</a>`;
         // every episode is linked twice (number and title column)
         return { ok: true, text: async () => Array.from({ length: siteCounts[site][s - 1] || 0 }, (_, i) => row(i) + row(i)).join('') };
@@ -85,6 +90,16 @@ assert.deepStrictEqual(jwplayer('sources: [{file:"/v.mp4",label:"720p"}]', 'http
     // Demon Slayer: TMDB S3E1 (abs 34) is site staffel-2/episode-8, NOT staffel-3/episode-1 (which is TMDB S4E1)
     assert.strictEqual(await resolveEpisodePath('https://a.example', '/anime/y', 3, 1, { 1: 26, 2: 7, 3: 11, 4: 11, 5: 8 }), '/anime/y/staffel-2/episode-8');
     assert.strictEqual(await resolveEpisodePath('https://a.example', '/anime/y', 4, 1, { 1: 26, 2: 7, 3: 11, 4: 11, 5: 8 }), '/anime/y/staffel-3/episode-1');
+    // Superstore (Issue #3): TMDB S2 has 22 (Olympics special), s.to S2 has 21 -> S4E15 must stay staffel-4/episode-15 (not +1)
+    const superstoreTmdb = { 1: 11, 2: 22, 3: 22, 4: 22, 5: 21, 6: 15 };
+    assert.strictEqual(await resolveEpisodePath('https://a.example', '/anime/z', 4, 15, superstoreTmdb, { preferDirect: true }), '/anime/z/staffel-4/episode-15');
+    assert.strictEqual(await resolveEpisodePath('https://a.example', '/anime/z', 4, 15, superstoreTmdb), '/anime/z/staffel-4/episode-15');
+    // Missing episode in S2 (ep 22) must return null, NOT spill into S3E1
+    assert.strictEqual(await resolveEpisodePath('https://a.example', '/anime/z', 2, 22, superstoreTmdb, { preferDirect: true }), null);
+    // Failed season fetch during absolute mapping must abort (null) rather than silently skipping S1
+    failSeasonFetch = true;
+    assert.strictEqual(await resolveEpisodePath('https://a.example', '/anime/y', 3, 1, { 1: 26, 2: 7, 3: 11, 4: 11, 5: 8 }), null);
+    failSeasonFetch = false;
     // Serienstream: eigener SHA-256/ALTCHA-Löser muss mit crypto-js übereinstimmen (Salt kürzer und länger als ein Block)
     esbuild.buildSync({ entryPoints: ['src/serienstream/pow.js'], outfile: 'node_modules/.cache/check/pow.js', bundle: true, format: 'cjs', platform: 'neutral' });
     const { sha256Hex, solvePow } = require('./node_modules/.cache/check/pow.js');

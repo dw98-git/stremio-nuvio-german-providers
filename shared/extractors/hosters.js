@@ -4,12 +4,22 @@ import { fetchPage, jwplayer, origin, quality, scripts, unpack } from './util.js
 
 const CryptoJS = require('crypto-js');
 
+async function voeFetch(url, headers) {
+    try {
+        return await fetchPage(url, headers);
+    } catch (e) {
+        if (!/\bHTTP 503\b/.test(String(e && e.message))) throw e;
+        await new Promise(r => setTimeout(r, 400 + Math.floor(Math.random() * 500)));
+        return fetchPage(url, headers);
+    }
+}
+
 export async function voe(url, referer) {
-    let html = await fetchPage(url, { Referer: referer || url });
+    let html = await voeFetch(url, { Referer: referer || url });
     const redirect = html.match(/window\.location\.href\s*=\s*'([^']+)';/);
     if (redirect) {
         url = redirect[1];
-        html = await fetchPage(url, { Referer: referer || url });
+        html = await voeFetch(url, { Referer: referer || url });
     }
     const json = (html.match(/<script type="application\/json">([\s\S]*?)<\/script>/) || [])[1];
     if (!json) return [];
@@ -140,7 +150,7 @@ export async function sniff(url, referer) {
     if (html.includes('/pass_md5/')) return dood(url);
     // Vidara (vidara.so, odysseusa.cc...): stream URL comes from POST /api/stream
     if (html.includes('"/api/stream"') && html.includes('filecode')) {
-        const d = await getJson(origin(url) + '/api/stream', { method: 'POST', body: JSON.stringify({ filecode: url.split('/').filter(Boolean).pop(), device: 'web' }), headers: { 'Content-Type': 'application/json', Referer: url } });
+        const d = await getJson(origin(url) + '/api/stream', { method: 'POST', body: JSON.stringify({ filecode: url.split('?')[0].split('/').filter(Boolean).pop(), device: 'web' }), headers: { 'Content-Type': 'application/json', Referer: url } });
         return d.streaming_url ? [{ url: d.streaming_url, quality: 'auto', headers: { Referer: origin(url) + '/' } }] : [];
     }
     // FireStream: signed URL from POST /api/videos/<slug>/resolve with the page's token blob

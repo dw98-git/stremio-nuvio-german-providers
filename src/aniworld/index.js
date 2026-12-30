@@ -8,25 +8,41 @@ import { createGate } from '../serienstream/gate.js';
 
 // Since the redesign AniWorld runs the same software as serienstream.to: /suche search page, /anime/<slug> URLs and
 // hoster buttons with data-play-url="/r?t=…" behind the same ALTCHA redirect gate. The old /ajax/search is gone (404).
-const BASE = 'https://aniworld.to';
+// Primary domain + official AniWorld mirror & direct proxy IP fallback (works even if ISP DNS blocks aniworld.to)
+const BASES = ['https://aniworld.to', 'https://aniworld.cc', 'http://186.2.175.111'];
+let activeBaseIdx = 0;
 // data-language-id: 1 "Deutsch · Synchron", 3 "Deutsch · Untertitel", 2 "Englisch · Untertitel" (audio Japanese)
 const LANG = { 1: 'Deutsch', 3: 'Japanisch, dt. UT', 2: 'Japanisch, engl. UT' };
 
 const clean = s => String(s || '').replace(/<[^>]+>/g, '').replace(/&amp;/g, '&').replace(/&#0?39;/g, "'").replace(/&quot;/g, '"').replace(/\s+/g, ' ').trim();
 
 async function searchPage(term, type) {
-    return load(await getText(`${BASE}/suche?term=${encodeURIComponent(term)}&type=${type}`, { headers: { Referer: `${BASE}/suche` } }));
+    let lastErr = null;
+    for (let offset = 0; offset < BASES.length; offset++) {
+        const idx = (activeBaseIdx + offset) % BASES.length;
+        const base = BASES[idx];
+        try {
+            const html = await getText(`${base}/suche?term=${encodeURIComponent(term)}&type=${type}`, { headers: { Referer: `${base}/suche` } });
+            activeBaseIdx = idx;
+            return { base, $: load(html) };
+        } catch (e) {
+            lastErr = e;
+        }
+    }
+    throw lastErr || new Error('all AniWorld endpoints failed');
 }
 
 async function searchShows(term) {
-    const $ = await searchPage(term, 'shows');
-    return all($, 'a.show-cover').map(a => ({ link: a.attr('href'), title: clean($('img', a).attr('alt')) }))
+    const { base, $ } = await searchPage(term, 'shows');
+    const items = all($, 'a.show-cover').map(a => ({ link: a.attr('href'), title: clean($('img', a).attr('alt')) }))
         .filter(i => /^\/anime\/[^/]+$/.test(i.link || ''));
+    return { base, items };
 }
 
 async function searchEpisodes(term) {
-    const $ = await searchPage(term, 'episodes');
-    return all($, 'a.search-row').map(a => ({ link: a.attr('href'), title: clean($('.search-row__title', a).html()) }));
+    const { base, $ } = await searchPage(term, 'episodes');
+    const items = all($, 'a.search-row').map(a => ({ link: a.attr('href'), title: clean($('.search-row__title', a).html()) }));
+    return { base, items };
 }
 
 // the search wants short queries: 'Frieren: Beyond Journey's End' -> also 'Frieren' (series) / the last part (movies)
@@ -34,24 +50,40 @@ const queries = (titles, part) => [].concat(...titles.map(t => [t, part(t.split(
     .filter((x, i, a) => x && x.length > 3 && a.indexOf(x) === i);
 
 async function findSeries(meta, part) {
+    let base = null;
     for (const term of queries(meta.titles, part)) {
-        const series = await pickSeries(await searchShows(term), meta, BASE);
-        if (series) return series;
+        const res = await searchShows(term);
+        base = res.base;
+        const series = await pickSeries(res.items, meta, base);
+        if (series) return { base, series };
     }
-    return bySlug(BASE, '/anime/', meta);
+    if (base) {
+        const slug = await bySlug(base, '/anime/', meta);
+        return slug ? { base, series: slug } : null;
+    }
+    for (let offset = 0; offset < BASES.length; offset++) {
+        const idx = (activeBaseIdx + offset) % BASES.length;
+        const slug = await bySlug(BASES[idx], '/anime/', meta);
+        if (slug) {
+            activeBaseIdx = idx;
+            return { base: BASES[idx], series: slug };
+        }
+    }
+    return null;
 }
 
 // standalone films are their own entry (staffel-1/episode-1); franchise films are staffel-0 episodes
 // ("The Last: Naruto the Movie" = Naruto Shippuden S0 E7), found through the episode search
 async function findMovie(meta) {
     const last = p => p[p.length - 1];
-    const series = await findSeries(meta, last);
-    if (series) return series.link + '/staffel-1/episode-1';
+    const found = await findSeries(meta, last);
+    if (found) return { base: found.base, path: found.series.link + '/staffel-1/episode-1' };
     const wanted = meta.titles.map(norm);
     for (const term of queries(meta.titles, last)) {
-        const films = (await searchEpisodes(term)).filter(i => /^\/anime\/[^/]+\/staffel-0\/episode-\d+$/.test(i.link || ''));
+        const res = await searchEpisodes(term);
+        const films = res.items.filter(i => /^\/anime\/[^/]+\/staffel-0\/episode-\d+$/.test(i.link || ''));
         const film = films.find(i => wanted.includes(norm(i.title))) || films.find(i => norm(i.title).includes(norm(term)));
-        if (film) return film.link;
+        if (film) return { base: res.base, path: film.link };
     }
     return null;
 }
@@ -59,16 +91,22 @@ async function findMovie(meta) {
 async function getStreams(tmdbId, mediaType, season, episode) {
     try {
         const meta = await getMeta(tmdbId, mediaType);
+        let base = BASES[activeBaseIdx];
         let path = null;
-        if (mediaType === 'movie') path = await findMovie(meta);
-        else if (season != null && episode != null) {
-            const series = await findSeries(meta, p => p[0]);
-            if (series) path = await resolveEpisodePath(BASE, series.link, season, episode, meta.seasonCounts);
+        if (mediaType === 'movie') {
+            const hit = await findMovie(meta);
+            if (hit) { base = hit.base; path = hit.path; }
+        } else if (season != null && episode != null) {
+            const found = await findSeries(meta, p => p[0]);
+            if (found) {
+                base = found.base;
+                path = await resolveEpisodePath(base, found.series.link, season, episode, meta.seasonCounts);
+            }
         }
         if (!path) return [];
         // one cookie session serves every hoster link of this episode
-        const gate = createGate(BASE);
-        const epUrl = BASE + path;
+        const gate = createGate(base);
+        const epUrl = base + path;
         const { html } = await gate.episode(epUrl);
         const $ = load(html);
         // "Anbieter" buttons are placeholders without a hoster behind them

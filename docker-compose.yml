@@ -1,5 +1,6 @@
 services:
   addon:
+    # Fork: immer lokal bauen - das GHCR-Image des Originals enthält die eigenen Erweiterungen nicht
     build: .
     image: stremio-nuvio-german-providers:latest
     container_name: stremio-nuvio-german-providers
@@ -14,9 +15,11 @@ services:
       FALLBACK_PROXY: ${FALLBACK_PROXY:-true}
       PROXY_SECRET: ${PROXY_SECRET:-}
       PROXY_TTL_SECONDS: ${PROXY_TTL_SECONDS:-21600}
+      PROXY_CACHE_MB: ${PROXY_CACHE_MB:-64}
+      PROXY_PREFETCH_SEGMENTS: ${PROXY_PREFETCH_SEGMENTS:-2}
       PROXY_AUTH_TOKEN: ${PROXY_AUTH_TOKEN:-}
       CACHE_TTL_SECONDS: ${CACHE_TTL_SECONDS:-180}
-      OVERALL_TIMEOUT_MS: ${OVERALL_TIMEOUT_MS:-30000}
+      OVERALL_TIMEOUT_MS: ${OVERALL_TIMEOUT_MS:-20000}
       PROBE_METADATA: ${PROBE_METADATA:-true}
       PROBE_CACHE_TTL_SECONDS: ${PROBE_CACHE_TTL_SECONDS:-1800}
       PROBE_PER_URL_TIMEOUT_MS: ${PROBE_PER_URL_TIMEOUT_MS:-2500}
@@ -29,6 +32,16 @@ services:
       FORCE_DIRECT_HOSTS: ${FORCE_DIRECT_HOSTS:-}
       ADDON_NAME: ${ADDON_NAME:-German Providers (Self-Hosted)}
       ADDON_ID: ${ADDON_ID:-com.germanproviders.selfhosted}
+      AUTO_DOH_FALLBACK: ${AUTO_DOH_FALLBACK:-true}
+      AIOSTREAMS_FORMAT: ${AIOSTREAMS_FORMAT:-false}
+      EGRESS_PROXY: ${EGRESS_PROXY:-}
+      NO_PROXY: ${NO_PROXY:-}
+    # Der Server nutzt standardmäßig deinen eigenen System-/Router-/Pi-hole-DNS und
+    # schaltet bei ISP-DNS-Sperren (CUII) automatisch pro blockierter Domain auf DoH
+    # (1.1.1.1 / 8.8.8.8) um. Optional kannst du auch feste Container-DNS setzen:
+    # dns:
+    #   - 1.1.1.1
+    #   - 9.9.9.9
     restart: unless-stopped
 
   # Optional, für DoodStream: mit COMPOSE_PROFILES=mediaflow in der .env mitstarten. Beide nur intern erreichbar.
