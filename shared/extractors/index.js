@@ -31,7 +31,8 @@ async function extract(url) {
         { signal: AbortSignal.timeout(MEDIAFLOW_TIMEOUT_MS) });
     if (!res.ok) throw new Error(`MediaFlow HTTP ${res.status}`);
     const data = await res.json();
-    return [{ url: data.destination_url, quality: 'auto', headers: data.request_headers || {} }];
+    // Dood ist immer MP4, die URL hat aber keine Endung. Das Fragment geht nie über die Leitung.
+    return [{ url: data.destination_url + '#.mp4', quality: 'auto', headers: data.request_headers || {} }];
 }
 
 async function viaMediaFlow(url) {
@@ -53,9 +54,11 @@ async function viaMediaFlow(url) {
     return streams.map(s => Object.assign({}, s));
 }
 
-// Dood answers every non-browser client with a Cloudflare challenge on all of these domains, so asking only costs a
-// request, and Nuvio TV runs a plugin's requests one after the other. Unknown Dood mirrors still go through sniff().
-const BLOCKED = ['dood', 'd000d.com', 'vide0.net', 'dsvplay.com', 'dooodster.com', 'doods.pro', 'playmogo.com', 'd0000d.com', 'ds2play.com', 'doodstream.com', 'do7go.com'];
+// Dood answers every non-browser client with a Cloudflare challenge on all of these domains; with MEDIAFLOW_URL
+// they are resolved there, otherwise asking only costs a request. Unknown Dood mirrors still go through sniff().
+const DOOD = ['dood', 'd000d.com', 'vide0.net', 'dsvplay.com', 'dooodster.com', 'doods.pro', 'playmogo.com', 'd0000d.com', 'ds2play.com', 'ds2video.com', 'doodstream.com', 'do7go.com', 'myvidplay.com'];
+// Netu/HQQ, Byse and dead adblock wrappers: CAPTCHA/PoW or dead endpoints, never worth a request
+const BLOCKED = ['netu.tv', 'hqq.tv', 'hqq.to', 'waaw.to', 'byse', 'goodstream.uno', 'streamtapeadblock.art', 'streamtapeadblockuser.xyz'];
 
 const hostOf = url => (url.match(/^https?:\/\/(?:www\.)?([^/:?#]+)/i) || [])[1] || '';
 const listed = (host, names) => names.some(n => host === n || (!n.includes('.') && host.includes(n)));
@@ -69,13 +72,15 @@ export function decoderFor(url) {
 export async function resolveEmbed(url, referer) {
     if (!url) return [];
     if (url.startsWith('//')) url = 'https:' + url;
-    const dood = listed(hostOf(url), BLOCKED);
-    if (dood && !mediaFlow()) return [];
+    const dood = listed(hostOf(url), DOOD);
+    if (listed(hostOf(url), BLOCKED) || (dood && !mediaFlow())) return [];
     try {
         const host = url.split('/')[2].replace(/^www\./, '');
         return (await (dood ? viaMediaFlow : decoderFor(url))(url, referer)).filter(s => s.url).map(s => Object.assign(s, { host }));
     } catch (e) {
-        console.error(`[extractor] ${url}: ${e.message}`);
+        const c = e && e.cause;
+        const detail = c ? (c.code || c.message || '') : '';
+        console.error(`[extractor] ${url}: ${e.message}${detail && detail !== e.message ? ` (${detail})` : ''}`);
         return [];
     }
 }

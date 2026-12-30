@@ -4,17 +4,18 @@ import { pickBest } from '../../shared/match.js';
 import { load, all } from '../../shared/dom.js';
 import { resolveEmbed } from '../../shared/extractors/index.js';
 
-const BASE = 'https://kinoger.com';
+const BASES = ['https://kinoger.com', 'https://kinoger.to'];
+let activeBaseIdx = 0;
 
 // fsst.online / incvideo1.online embeds contain plain multi-quality MP4 entries:
 //   file:"[360p]https://.../360p.mp4/,[720p]https://.../720p.mp4/,[1080p]https://.../1080p.mp4/"
-async function resolveFsst(url) {
-    const res = await request(url, { headers: { Referer: BASE + '/' } });
+async function resolveFsst(url, base) {
+    const res = await request(url, { headers: { Referer: base + '/' } });
     const html = await res.text();
     const m = html.match(/file\s*:\s*"([^"]*\.mp4[^"]*)"/i);
     if (!m) return [];
     const finalOrigin = (res.url || url).match(/^https?:\/\/[^/]+/);
-    const ref = finalOrigin ? finalOrigin[0] + '/' : BASE + '/';
+    const ref = finalOrigin ? finalOrigin[0] + '/' : base + '/';
     const out = [];
     for (const part of m[1].split(',')) {
         const pm = part.trim().match(/^(?:\[(\d{3,4}p)\])?(https?:\/\/.+)$/i);
@@ -83,17 +84,37 @@ function extractEmbedUrls(html, mediaType, season, episode) {
     return urls;
 }
 
-async function resolveOne(url) {
+async function resolveOne(url, base) {
     try {
         if (/^https?:\/\/(?:www\.)?(?:fsst\.online|incvideo\d*\.online)\//i.test(url)) {
-            const out = await resolveFsst(url);
+            const out = await resolveFsst(url, base);
             if (out.length) return out;
         }
-        return await resolveEmbed(url, BASE + '/');
+        return await resolveEmbed(url, base + '/');
     } catch (e) {
         console.error(`[KinoGer] ${url}: ${e.message}`);
         return [];
     }
+}
+
+async function searchWithFallback(story) {
+    let lastErr = null;
+    for (let offset = 0; offset < BASES.length; offset++) {
+        const idx = (activeBaseIdx + offset) % BASES.length;
+        const base = BASES[idx];
+        try {
+            const html = await postForm(base + '/', { do: 'search', subaction: 'search', story });
+            if (html.includes('challenges.cloudflare.com')) {
+                lastErr = new Error('Cloudflare challenge on ' + base);
+                continue;
+            }
+            activeBaseIdx = idx;
+            return { base, html };
+        } catch (e) {
+            lastErr = e;
+        }
+    }
+    throw lastErr || new Error('all KinoGer mirrors failed');
 }
 
 async function getStreams(tmdbId, mediaType, season, episode) {
@@ -102,12 +123,13 @@ async function getStreams(tmdbId, mediaType, season, episode) {
         const meta = await getMeta(tmdbId, mediaType);
         const wantSeries = mediaType === 'tv';
         let hit = null;
+        let base = BASES[activeBaseIdx];
 
         // DLE search via POST / works cleanly without Cloudflare (unlike /index.php?do=search)
         for (const q of meta.titles) {
-            const html = await postForm(BASE + '/', { do: 'search', subaction: 'search', story: q });
-            if (html.includes('challenges.cloudflare.com')) return [];
-            const $ = load(html);
+            const res = await searchWithFallback(q);
+            base = res.base;
+            const $ = load(res.html);
             const items = all($, 'div.title a[href*="/stream/"]').map(a => {
                 const href = a.attr('href') || '';
                 const parsed = parseSearchTitle(a.text());
@@ -119,12 +141,13 @@ async function getStreams(tmdbId, mediaType, season, episode) {
         }
         if (!hit) return [];
 
-        const pageUrl = hit.href.startsWith('http') ? hit.href : BASE + hit.href;
-        const pageHtml = await getText(pageUrl, { headers: { Referer: BASE + '/' } });
+        const pagePath = hit.href.replace(/^https?:\/\/[^/]+/, '');
+        const pageUrl = base + (pagePath.startsWith('/') ? pagePath : '/' + pagePath);
+        const pageHtml = await getText(pageUrl, { headers: { Referer: base + '/' } });
         const embeds = extractEmbedUrls(pageHtml, mediaType, season, episode);
         if (!embeds.length) return [];
 
-        const groups = await Promise.all(embeds.map(resolveOne));
+        const groups = await Promise.all(embeds.map(u => resolveOne(u, base)));
         const streams = [];
         for (const g of groups) {
             for (const s of g) {

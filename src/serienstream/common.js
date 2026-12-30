@@ -18,26 +18,54 @@ export async function pickSeries(items, meta, base) {
     return hits[0] || null;
 }
 
-// TMDB and these sites split the same show into seasons differently (Demon Slayer: TMDB S2=7/S3=11 vs
-// AniWorld staffel-2=18/staffel-3=11, both 63 total). Mapping staffel-${season}/episode-${episode} directly then
-// plays a real but WRONG episode. Resolve by absolute episode position instead: sum TMDB's episode_count for the
-// seasons before the requested one (specials season 0 excluded), then walk the site's staffeln from staffel-1
-// accumulating their episode counts until that position is reached. Invariant to how either side cuts seasons.
-export async function resolveEpisodePath(base, link, season, episode, seasonCounts) {
+// TMDB and anime sites sometimes split the same show into seasons differently (Demon Slayer: TMDB S2=7/S3=11 vs
+// AniWorld staffel-2=18/staffel-3=11, both 63 total). On the other hand, normal TV shows on serienstream.to
+// (e.g. Superstore) match TMDB's season numbering 1:1 while a single special episode inside a season on TMDB
+// would shift every later season by +1 under pure absolute mapping.
+// Strategy:
+//   1. When season counts match (or opts.preferDirect is set for serienstream.to) and the target staffel exists,
+//      check /staffel-<season> directly first and return /staffel-<season>/episode-<episode> when in range.
+//   2. Only fall back to absolute-position walking when TMDB and the site genuinely split seasons differently.
+//   3. Never silently skip a season whose page fetch fails — abort (return null) rather than playing a wrong episode.
+export async function resolveEpisodePath(base, link, season, episode, seasonCounts, opts = {}) {
     const counts = seasonCounts || {};
-    const haveCounts = Object.keys(counts).some(k => +k >= 1 && counts[k] > 0);
+    const tmdbSeasons = Object.keys(counts).map(Number).filter(n => n >= 1 && counts[n] > 0).sort((a, b) => a - b);
+    const haveCounts = tmdbSeasons.length > 0;
     // without TMDB season data an absolute position is unsafe for multi-season requests -> keep direct coordinates
     if (!haveCounts && season > 1) return `${link}/staffel-${season}/episode-${episode}`;
-    let abs = episode;
-    for (let n = 1; n < season; n++) abs += counts[n] || 0;
-    const seriesHtml = await getText(base + link).catch(() => '');
+
+    const seriesHtml = await getText(base + link).catch(() => null);
+    if (seriesHtml == null) return `${link}/staffel-${season}/episode-${episode}`;
     const staffeln = [...new Set((seriesHtml.match(new RegExp(`${link}/staffel-(\\d+)`, 'g')) || [])
         .map(m => Number(m.match(/staffel-(\d+)$/)[1])))].filter(s => s >= 1).sort((a, b) => a - b);
     if (!staffeln.length) return `${link}/staffel-${season}/episode-${episode}`;
+
+    const epCountFor = async s => {
+        const html = await getText(`${base}${link}/staffel-${s}`).catch(() => null);
+        if (html == null) return null;
+        return new Set(html.match(new RegExp(`${link}/staffel-${s}/episode-\\d+`, 'g')) || []).size;
+    };
+
+    const sameSeasonCount = haveCounts && staffeln.length === tmdbSeasons.length;
+    if ((opts.preferDirect || sameSeasonCount) && staffeln.includes(season)) {
+        const directCount = await epCountFor(season);
+        if (directCount == null) return null;
+        if (episode >= 1 && episode <= directCount) {
+            return `${link}/staffel-${season}/episode-${episode}`;
+        }
+        // When both sides have the same number of seasons (or the season length is within 2 eps, e.g.
+        // a missing special / unuploaded latest episode), do not spill into the next season.
+        const tmdbSeasonLen = counts[season] || 0;
+        if (!haveCounts || sameSeasonCount || (tmdbSeasonLen > 0 && tmdbSeasonLen <= directCount + 2)) {
+            return null;
+        }
+    }
+
+    let abs = episode;
+    for (let n = 1; n < season; n++) abs += counts[n] || 0;
     for (const s of staffeln) {
-        const html = await getText(`${base}${link}/staffel-${s}`).catch(() => '');
-        const count = new Set(html.match(new RegExp(`${link}/staffel-${s}/episode-\\d+`, 'g'))).size;
-        if (!count) continue;
+        const count = await epCountFor(s);
+        if (count == null || count === 0) return null;
         if (abs <= count) return `${link}/staffel-${s}/episode-${abs}`;
         abs -= count;
     }

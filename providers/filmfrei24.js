@@ -21,17 +21,24 @@ var __async = (__this, __arguments, generator) => {
 
 // shared/http.js
 var UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
-var DEADLINE_MS = 25e3;
+var DEADLINE_MS = 18e3;
+var REQUEST_TIMEOUT_MS = 6e3;
 var running = 0;
 var idle = [];
 var deadline = Infinity;
 function send(url, opts) {
-  if (Date.now() > deadline) return Promise.reject(new Error(`deadline reached, skipped ${url}`));
+  const remaining = deadline - Date.now();
+  if (remaining <= 0) return Promise.reject(new Error(`deadline reached, skipped ${url}`));
   running++;
   const done = () => {
     if (--running === 0) idle.splice(0).forEach((resolve) => resolve());
   };
-  return fetch(url, opts).then((res) => {
+  const reqOpts = opts ? Object.assign({}, opts) : {};
+  if (!reqOpts.signal && typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function") {
+    const timeoutMs = Number.isFinite(remaining) ? Math.max(500, Math.min(REQUEST_TIMEOUT_MS, remaining)) : REQUEST_TIMEOUT_MS;
+    reqOpts.signal = AbortSignal.timeout(timeoutMs);
+  }
+  return fetch(url, reqOpts).then((res) => {
     done();
     return res;
   }, (err) => {
@@ -80,7 +87,9 @@ function provider(getStreams2) {
         try {
           streams = (yield getStreams2(tmdbId, mediaType, season, episode)) || [];
         } catch (e) {
-          console.error(e.message);
+          const c = e && e.cause;
+          const detail = c ? c.code || c.message || "" : "";
+          console.error(detail && detail !== e.message ? `${e.message} (${detail})` : e.message);
         }
         if (running) yield new Promise((resolve) => idle.push(resolve));
         const rank = (lang) => lang === "Deutsch" ? 0 : /dt\. UT|OmU/.test(lang) ? 1 : 2;

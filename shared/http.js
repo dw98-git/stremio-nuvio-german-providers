@@ -5,14 +5,21 @@ export const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 
 // answers once none is running. After DEADLINE_MS no new request starts, to stay clear of Nuvio's timeout.
 // Nuvio TV's fetch blocks, so a plugin's requests run one after the other and cannot be aborted, and it runs ten
 // plugins at a time: a slow one holds a slot the others wait for. The budget is what keeps that short.
-const DEADLINE_MS = 25000;
+const DEADLINE_MS = 18000;
+const REQUEST_TIMEOUT_MS = 6000;
 let running = 0, idle = [], deadline = Infinity;
 
 export function send(url, opts) {
-    if (Date.now() > deadline) return Promise.reject(new Error(`deadline reached, skipped ${url}`));
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) return Promise.reject(new Error(`deadline reached, skipped ${url}`));
     running++;
     const done = () => { if (--running === 0) idle.splice(0).forEach(resolve => resolve()); };
-    return fetch(url, opts).then(res => { done(); return res; }, err => { done(); throw err; });
+    const reqOpts = opts ? Object.assign({}, opts) : {};
+    if (!reqOpts.signal && typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function') {
+        const timeoutMs = Number.isFinite(remaining) ? Math.max(500, Math.min(REQUEST_TIMEOUT_MS, remaining)) : REQUEST_TIMEOUT_MS;
+        reqOpts.signal = AbortSignal.timeout(timeoutMs);
+    }
+    return fetch(url, reqOpts).then(res => { done(); return res; }, err => { done(); throw err; });
 }
 
 // Nuvio mobile/desktop show only `name` and `quality` (not `title`), Nuvio TV shows `name - quality` plus `title`,
@@ -59,7 +66,9 @@ export function provider(getStreams) {
             try {
                 streams = (await getStreams(tmdbId, mediaType, season, episode)) || [];
             } catch (e) {
-                console.error(e.message);
+                const c = e && e.cause;
+                const detail = c ? (c.code || c.message || '') : '';
+                console.error(detail && detail !== e.message ? `${e.message} (${detail})` : e.message);
             }
             if (running) await new Promise(resolve => idle.push(resolve));
             // German dub first, then German subtitles, then the rest; within a group the provider's own order stays
